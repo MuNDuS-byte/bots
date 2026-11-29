@@ -1,0 +1,397 @@
+'use strict';
+
+const { test, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+    vec,
+    key,
+    Movements,
+    GoalFollow,
+    installPathfinderMock,
+    deferred,
+} = require('./helpers');
+
+installPathfinderMock();
+const chopPlugin = require('../lumberjack-bot/chop');
+
+const BLOCKS = [
+    'air',
+    'oak_log',
+    'stripped_oak_log',
+    'oak_leaves',
+    'birch_log',
+    'birch_leaves',
+    'grass_block',
+    'dirt',
+    'stone',
+];
+const blocksArray = BLOCKS.map((name, id) => ({ id, name }));
+const registry = {
+    blocksArray,
+    blocksByName: Object.fromEntries(blocksArray.map((b) => [b.name, b])),
+    itemsByName: {
+        oak_log: { id: 101 },
+        birch_log: { id: 104 },
+        iron_axe: { id: 200 },
+    },
+};
+
+const AXE = { name: 'iron_axe', type: 200, count: 1 };
+
+function createWorld() {
+    const blocks = new Map();
+    return {
+        set(position, name) {
+            blocks.set(key(position), name);
+        },
+        remove(position) {
+            blocks.delete(key(position));
+        },
+        blockAt(position) {
+            const p = position.floored();
+            const name = blocks.get(key(p)) || 'air';
+            return { name, type: registry.blocksByName[name].id, position: p };
+        },
+        all() {
+            return [...blocks.keys()].map((k) =>
+                this.blockAt(vec(...k.split(',').map(Number))),
+            );
+        },
+    };
+}
+
+// A small tree: ground block, a straight trunk and leaves around the top.
+function addTree(world, base, options = {}) {
+    const {
+        height = 4,
+        log = 'oak_log',
+        ground = 'grass_block',
+        leaves = true,
+    } = options;
+    world.set(base.offset(0, -1, 0), ground);
+    for (let y = 0; y < height; y++) world.set(base.offset(0, y, 0), log);
+    if (leaves) {
+        const leaf = log.replace('_log', '_leaves');
+        world.set(base.offset(0, height, 0), leaf);
+        world.set(base.offset(1, height - 1, 1), leaf);
+        world.set(base.offset(-1, height - 1, -1), leaf);
+    }
+}
+
+function createBot({ world, items = [], pickupOnDig = true } = {}) {
+    const inventory = items.map((item) => ({ ...item }));
+    const bot = {
+        registry,
+        chatMessages: [],
+        dug: [],
+        equipped: [],
+        gotoGoals: [],
+        movementsSet: [],
+        entities: [],
+        stopDiggingCalls: 0,
+        entity: { position: vec(0, 64, 3) },
+        chat(message) {
+            bot.chatMessages.push(message);
+        },
+        pathfinder: {
+            movements: 'previous movements',
+            goals: [],
+            setMovements(movements) {
+                this.movements = movements;
+                bot.movementsSet.push(movements);
+            },
+            setGoal(goal) {
+                this.goals.push(goal);
+            },
+            goto: async (goal) => {
+                bot.gotoGoals.push(goal);
+                if (bot.onGoto) await bot.onGoto(goal);
+                if ('x' in goal) bot.entity.position = vec(goal.x, goal.y, goal.z);
+            },
+        },
+        blockAt: (position) => world.blockAt(position),
+        findBlock({ matching, useExtraInfo, maxDistance }) {
+            return (
+                world
+                    .all()
+                    .filter((block) => matching.includes(block.type))
+                    .filter(
+                        (block) =>
+                            block.position.distanceTo(bot.entity.position) <=
+                            maxDistance,
+                    )
+                    .filter((block) => useExtraInfo(block))
+                    .sort(
+                        (a, b) =>
+                            a.position.distanceTo(bot.entity.position) -
+                            b.position.distanceTo(bot.entity.position),
+                    )[0] || null
+            );
+        },
+        canDigBlock: () => true,
+        equip: async (item, destination) => {
+            bot.equipped.push([item.name, destination]);
+        },
+        lookAt: async () => {},
+        dig: async (block) => {
+            bot.dug.push(block.position.toArray());
+            world.remove(block.position);
+            if (pickupOnDig) bot.addItem(block.name);
+        },
+        stopDigging() {
+            bot.stopDiggingCalls++;
+        },
+        waitForTicks: async () => {},
+        nearestEntity: (filter) => bot.entities.find(filter) || null,
+        addItem(name, count = 1) {
+            const type = registry.itemsByName[name].id;
+            inventory.push({ name, type, count });
+        },
+        inventory: {
+            items: () => inventory,
+            count: (type) =>
+                inventory
+                    .filter((item) => item.type === type)
+                    .reduce((sum, item) => sum + item.count, 0),
+        },
+    };
+    chopPlugin(bot);
+    return bot;
+}
+
+let world;
+beforeEach(() => {
+    world = createWorld();
+});
+
+test('registers an inactive chop task', () => {
+    const bot = createBot({ world });
+    assert.equal(bot.chop.active, false);
+    assert.equal(typeof bot.chop.start, 'function');
+    assert.equal(typeof bot.chop.stop, 'function');
+});
+
+test('stop reports when the bot is not chopping', () => {
+    const bot = createBot({ world });
+    bot.chop.stop();
+    assert.deepEqual(bot.chatMessages, ['I am not chopping.']);
+    assert.equal(bot.stopDiggingCalls, 0);
+});
+
+test('reports when no tree is nearby', async () => {
+    const bot = createBot({ world, items: [AXE] });
+    await bot.chop.start();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a suitable tree within 10 blocks.',
+    ]);
+    assert.equal(bot.chop.active, false);
+});
+
+test('ignores trees farther than 10 blocks', async () => {
+    addTree(world, vec(0, 64, -10));
+    const bot = createBot({ world, items: [AXE] });
+    await bot.chop.start();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a suitable tree within 10 blocks.',
+    ]);
+});
+
+test('refuses to chop without an axe', async () => {
+    addTree(world, vec(0, 64, 0));
+    const bot = createBot({ world });
+    await bot.chop.start();
+    assert.deepEqual(bot.chatMessages, ['I do not have an axe.']);
+    assert.deepEqual(bot.dug, []);
+    assert.equal(bot.chop.active, false);
+});
+
+const notSmallTrees = {
+    'a trunk standing on stone (e.g. a log house)': { ground: 'stone' },
+    'a trunk shorter than 3 logs': { height: 2 },
+    'a trunk taller than 8 logs': { height: 9 },
+    'logs without leaves': { leaves: false },
+};
+
+for (const [name, options] of Object.entries(notSmallTrees)) {
+    test(`does not treat ${name} as a small tree`, async () => {
+        addTree(world, vec(0, 64, 0), options);
+        const bot = createBot({ world, items: [AXE] });
+        await bot.chop.start();
+        assert.deepEqual(bot.chatMessages, [
+            'I cannot find a suitable tree within 10 blocks.',
+        ]);
+    });
+}
+
+test('does not treat a thick (2x2) trunk as a small tree', async () => {
+    addTree(world, vec(0, 64, 0));
+    addTree(world, vec(1, 64, 0));
+    const bot = createBot({ world, items: [AXE] });
+    await bot.chop.start();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a suitable tree within 10 blocks.',
+    ]);
+});
+
+test('ignores stripped logs', async () => {
+    addTree(world, vec(0, 64, 0), { log: 'stripped_oak_log', leaves: false });
+    world.set(vec(0, 68, 0), 'oak_leaves');
+    const bot = createBot({ world, items: [AXE] });
+    await bot.chop.start();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a suitable tree within 10 blocks.',
+    ]);
+});
+
+test('chops a tree from the bottom up, collects the wood and looks for the next one', async () => {
+    addTree(world, vec(0, 64, 0), { height: 5 });
+    const bot = createBot({ world, items: [AXE] });
+
+    await bot.chop.start();
+
+    assert.deepEqual(bot.dug, [
+        [0, 64, 0],
+        [0, 65, 0],
+        [0, 66, 0],
+        [0, 67, 0],
+        [0, 68, 0],
+    ]);
+    assert.ok(bot.equipped.every(([name, hand]) => name === 'iron_axe' && hand === 'hand'));
+    assert.equal(bot.inventory.count(101), 5);
+    assert.deepEqual(bot.chatMessages, [
+        'I found a tree. Going to it.',
+        'The tree is down. Collecting the wood.',
+        'I collected the wood. Looking for the next tree.',
+        'I cannot find a suitable tree within 10 blocks.',
+    ]);
+    assert.equal(bot.chop.active, false);
+});
+
+test('chops several trees in a row, nearest first', async () => {
+    addTree(world, vec(0, 64, 0), { height: 3 });
+    addTree(world, vec(5, 64, 3), { height: 4, log: 'birch_log' });
+    const bot = createBot({ world, items: [AXE] });
+
+    await bot.chop.start();
+
+    assert.equal(bot.inventory.count(101), 3);
+    assert.equal(bot.inventory.count(104), 4);
+    assert.deepEqual(bot.dug[0], [0, 64, 0]);
+    assert.equal(
+        bot.chatMessages.filter((m) => m === 'I found a tree. Going to it.').length,
+        2,
+    );
+});
+
+test('uses temporary movements that may only break leaves and restores the old ones', async () => {
+    addTree(world, vec(0, 64, 0));
+    const bot = createBot({ world, items: [AXE] });
+
+    await bot.chop.start();
+
+    const [movements, restored] = bot.movementsSet;
+    assert.ok(movements instanceof Movements);
+    assert.equal(movements.canDig, true);
+    assert.equal(movements.blocksCantBreak.has(registry.blocksByName.oak_leaves.id), false);
+    assert.equal(movements.blocksCantBreak.has(registry.blocksByName.birch_leaves.id), false);
+    assert.equal(movements.blocksCantBreak.has(registry.blocksByName.oak_log.id), true);
+    assert.equal(movements.blocksCantBreak.has(registry.blocksByName.dirt.id), true);
+    assert.equal(restored, 'previous movements');
+    assert.equal(bot.pathfinder.movements, 'previous movements');
+});
+
+test('walks to dropped wood that was not picked up', async () => {
+    addTree(world, vec(0, 64, 0), { height: 4 });
+    const bot = createBot({ world, items: [AXE], pickupOnDig: false });
+    const drop = {
+        id: 7,
+        position: vec(1, 64, 0),
+        getDroppedItem: () => ({ name: 'oak_log' }),
+    };
+    bot.onGoto = (goal) => {
+        if (goal instanceof GoalFollow && goal.entity === drop) {
+            bot.addItem('oak_log', 4);
+            bot.entities = [];
+        }
+    };
+    bot.entities = [drop];
+
+    await bot.chop.start();
+
+    assert.ok(bot.gotoGoals.some((goal) => goal instanceof GoalFollow && goal.range === 0));
+    assert.ok(bot.chatMessages.includes('I collected the wood. Looking for the next tree.'));
+});
+
+test('stops when the wood cannot be collected', async () => {
+    addTree(world, vec(0, 64, 0));
+    const bot = createBot({ world, items: [AXE], pickupOnDig: false });
+
+    await bot.chop.start();
+
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I chopped down one tree, but could not collect all the wood. Check inventory space and access to the drops.',
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('stop interrupts the walk to the tree', async () => {
+    addTree(world, vec(0, 64, 0));
+    const bot = createBot({ world, items: [AXE] });
+    const arrival = deferred();
+    bot.onGoto = () => arrival.promise;
+
+    const task = bot.chop.start();
+    assert.equal(bot.chop.active, true);
+
+    bot.chop.stop();
+    arrival.resolve();
+    await task;
+
+    assert.deepEqual(bot.dug, []);
+    assert.equal(bot.chop.active, false);
+    assert.equal(bot.stopDiggingCalls, 1);
+    assert.deepEqual(bot.pathfinder.goals, [null]);
+    assert.equal(bot.pathfinder.movements, 'previous movements');
+    assert.deepEqual(bot.chatMessages, [
+        'I found a tree. Going to it.',
+        'Stopped chopping.',
+    ]);
+});
+
+test('reports a failure when the tree cannot be reached', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0));
+    const bot = createBot({ world, items: [AXE] });
+    bot.onGoto = async () => {
+        throw new Error('No path to the goal!');
+    };
+
+    await bot.chop.start();
+
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I could not finish chopping the tree. It may be unreachable or require dirt or cobblestone to climb.',
+    );
+    assert.equal(bot.chop.active, false);
+    assert.equal(bot.pathfinder.movements, 'previous movements');
+});
+
+test('reports a failure when an upper log cannot be reached', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0), { height: 6 });
+    const bot = createBot({ world, items: [AXE] });
+    bot.canDigBlock = (block) => block.position.y < 68;
+
+    await bot.chop.start();
+
+    assert.deepEqual(bot.dug, [
+        [0, 64, 0],
+        [0, 65, 0],
+        [0, 66, 0],
+        [0, 67, 0],
+    ]);
+    assert.match(bot.chatMessages.at(-1), /^I could not finish chopping the tree/);
+    assert.equal(bot.chop.active, false);
+});

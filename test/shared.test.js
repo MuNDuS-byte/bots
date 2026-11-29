@@ -1,0 +1,570 @@
+'use strict';
+
+const { test, mock } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+const {
+    ROOT,
+    vec,
+    GoalNear,
+    GoalFollow,
+    GoalBlock,
+    mockModule,
+    installPathfinderMock,
+    createFakeBot,
+    say,
+    addPlayer,
+    flush,
+} = require('./helpers');
+
+const SHARED_PATH = require.resolve(path.join(ROOT, 'shared/index.js'));
+
+function loadSharedBot() {
+    const bot = createFakeBot('helper');
+    installPathfinderMock();
+    mockModule('mineflayer', {
+        createBot(options) {
+            bot.options = options;
+            return bot;
+        },
+    });
+    delete require.cache[SHARED_PATH];
+    const { createBaseBot } = require(SHARED_PATH);
+    createBaseBot({ username: 'helper' });
+    return bot;
+}
+
+test('defaults connection to Aternos server', () => {
+    const bot = loadSharedBot();
+    assert.deepEqual(bot.options, {
+        host: 'MooNDuS.aternos.me',
+        port: 17125,
+        username: 'helper',
+        auth: 'offline',
+        version: '1.21.11',
+    });
+});
+
+test('ignores its own messages and unknown commands', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot, 'helper');
+    say(bot, 'come', 'helper');
+    say(bot, 'hello bot');
+    say(bot, 'chop chop');
+    assert.deepEqual(bot.chatMessages, []);
+    assert.deepEqual(bot.pathfinder.goals, []);
+});
+
+test('come walks to the player position', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+
+    say(bot, 'come');
+
+    const { goal } = bot.pathfinder.goals.at(-1);
+    assert.ok(goal instanceof GoalNear);
+    assert.deepEqual([goal.x, goal.y, goal.z, goal.range], [10, 64, -5, 2]);
+    assert.deepEqual(bot.chatMessages, ['Coming to Steve.']);
+});
+
+test('commands are case and whitespace insensitive', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+
+    say(bot, '   COME   ');
+    say(bot, ' Stop    Follow ');
+
+    assert.deepEqual(bot.chatMessages, ['Coming to Steve.']);
+});
+
+test('come and follow report an invisible player', () => {
+    const bot = loadSharedBot();
+    say(bot, 'come', 'Alex');
+    say(bot, 'follow', 'Alex');
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot see Alex right now.',
+        'I cannot see Alex right now.',
+    ]);
+});
+
+test('follow keeps following until stop follow', () => {
+    const bot = loadSharedBot();
+    const player = addPlayer(bot);
+
+    say(bot, 'follow');
+    const { goal, dynamic } = bot.pathfinder.goals.at(-1);
+    assert.ok(goal instanceof GoalFollow);
+    assert.equal(goal.entity, player);
+    assert.equal(goal.range, 2);
+    assert.equal(dynamic, true);
+
+    say(bot, 'stop follow');
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+
+    say(bot, 'stop follow');
+    assert.deepEqual(bot.chatMessages, ['Following Steve.', 'Stopped following.']);
+});
+
+test('come and follow wake a sleeping bot', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+    bot.isSleeping = true;
+
+    say(bot, 'come');
+
+    assert.equal(bot.wake.mock.callCount(), 1);
+});
+
+test('inventory reports an empty inventory', () => {
+    const bot = loadSharedBot();
+    bot.inventory.slots = [{ name: 'oak_planks', count: 4 }, null, null];
+    say(bot, 'inventory');
+    assert.deepEqual(bot.chatMessages, ['My inventory is empty.']);
+});
+
+test('inventory lists items, skipping the crafting output slot', () => {
+    const bot = loadSharedBot();
+    bot.inventory.slots = [
+        { name: 'oak_planks', displayName: 'Oak Planks', count: 4 },
+        { name: 'oak_log', displayName: 'Oak Log', count: 5 },
+        null,
+        { name: 'cobblestone', count: 3 },
+    ];
+    say(bot, 'inventory');
+    assert.deepEqual(bot.chatMessages, ['Inventory: Oak Log x5, cobblestone x3']);
+});
+
+test('long inventories are split into delayed messages and can be interrupted', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bot = loadSharedBot();
+    bot.inventory.slots = [
+        null,
+        ...Array.from({ length: 36 }, (_, i) => ({
+            name: `item_${i}`,
+            displayName: `Item Number ${i}`,
+            count: 64,
+        })),
+    ];
+
+    say(bot, 'inventory');
+    assert.equal(bot.chatMessages.length, 1);
+    assert.match(bot.chatMessages[0], /^Inventory: Item Number 0 x64, /);
+
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.equal(bot.chatMessages.length, 2);
+    assert.ok(bot.chatMessages.every((m) => m.length <= 180));
+
+    say(bot, 'stop follow');
+    t.mock.timers.tick(1000);
+    await flush();
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.equal(bot.chatMessages.length, 2);
+});
+
+test('long inventories list every item', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bot = loadSharedBot();
+    const names = Array.from({ length: 36 }, (_, i) => `Item Number ${i}`);
+    bot.inventory.slots = [
+        null,
+        ...names.map((displayName) => ({ name: 'x', displayName, count: 1 })),
+    ];
+
+    say(bot, 'inventory');
+    for (let i = 0; i < 5; i++) {
+        t.mock.timers.tick(1000);
+        await flush();
+    }
+
+    const text = bot.chatMessages.join(', ');
+    for (const name of names) assert.ok(text.includes(`${name} x1`), name);
+});
+
+test('give drops everything except axes and food', async () => {
+    const bot = loadSharedBot();
+    bot.inventory.slots = [
+        null,
+        { name: 'oak_log', count: 10 },
+        { name: 'iron_axe', count: 1 },
+        { name: 'bread', count: 3 },
+        { name: 'cobblestone', count: 64 },
+        null,
+        { name: 'cooked_beef', count: 2 },
+        { name: 'iron_pickaxe', count: 1 },
+    ];
+
+    say(bot, 'give');
+    await flush();
+
+    assert.deepEqual(bot.tossed, ['oak_log', 'cobblestone', 'iron_pickaxe']);
+});
+
+test('give wakes a sleeping bot', async () => {
+    const bot = loadSharedBot();
+    bot.isSleeping = true;
+    say(bot, 'give');
+    await flush();
+    assert.equal(bot.wake.mock.callCount(), 1);
+});
+
+test('give reports when items cannot be dropped', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const bot = loadSharedBot();
+    bot.inventory.slots = [null, { name: 'dirt', count: 1 }];
+    bot.tossStack = async () => {
+        throw new Error('window closed');
+    };
+
+    say(bot, 'give');
+    await flush();
+
+    assert.deepEqual(bot.chatMessages, ['I could not drop all items.']);
+});
+
+test('sleep is refused during the day', async () => {
+    const bot = loadSharedBot();
+    bot.time.timeOfDay = 6000;
+    say(bot, 'sleep');
+    await flush();
+    assert.deepEqual(bot.chatMessages, ['I cannot sleep during the day.']);
+});
+
+test('sleep reports when already sleeping', async () => {
+    const bot = loadSharedBot();
+    bot.isSleeping = true;
+    say(bot, 'sleep');
+    await flush();
+    assert.deepEqual(bot.chatMessages, ['I am already sleeping.']);
+});
+
+test('sleep looks for a bed at night and during thunderstorms', async () => {
+    const night = loadSharedBot();
+    night.time.timeOfDay = 18000;
+    say(night, 'sleep');
+    await flush();
+    assert.deepEqual(night.chatMessages, ['I cannot find a bed within 30 blocks.']);
+
+    const storm = loadSharedBot();
+    storm.time.timeOfDay = 6000;
+    storm.isRaining = true;
+    storm.thunderState = 1;
+    say(storm, 'sleep');
+    await flush();
+    assert.deepEqual(storm.chatMessages, ['I cannot find a bed within 30 blocks.']);
+});
+
+test('sleep walks to a nearby bed and sleeps in it', async () => {
+    const bot = loadSharedBot();
+    bot.time.timeOfDay = 18000;
+    const bed = { name: 'red_bed', position: vec(3, 64, 4) };
+    let searchOptions;
+    bot.findBlock = (options) => {
+        searchOptions = options;
+        return bed;
+    };
+
+    say(bot, 'sleep');
+    await flush();
+
+    assert.equal(searchOptions.maxDistance, 30);
+    assert.equal(searchOptions.matching(bed), true);
+    assert.equal(searchOptions.matching({ name: 'stone' }), false);
+    const goal = bot.pathfinder.goto.mock.calls[0].arguments[0];
+    assert.deepEqual([goal.x, goal.y, goal.z, goal.range], [3, 64, 4, 2]);
+    assert.deepEqual(bot.sleep.mock.calls[0].arguments, [bed]);
+    assert.deepEqual(bot.chatMessages, []);
+});
+
+test('sleep explains why the bot cannot sleep', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const cases = {
+        'there are monsters nearby': 'I cannot sleep: monsters are nearby.',
+        "it's not night and it's not a thunderstorm": 'I cannot sleep during the day.',
+        'bed is occupied': 'I cannot sleep here.',
+    };
+
+    for (const [error, message] of Object.entries(cases)) {
+        const bot = loadSharedBot();
+        bot.time.timeOfDay = 18000;
+        bot.findBlock = () => ({ name: 'red_bed', position: vec(1, 64, 1) });
+        bot.sleep = async () => {
+            throw new Error(error);
+        };
+
+        say(bot, 'sleep');
+        await flush();
+
+        assert.deepEqual(bot.chatMessages, [message], error);
+    }
+});
+
+test('boat walks to a nearby boat and mounts it', async () => {
+    const bot = loadSharedBot();
+    const boat = { name: 'boat', position: vec(10, 64, 5), passengers: [] };
+    let searchFilter;
+    bot.nearestEntity = (filter) => {
+        searchFilter = filter;
+        return filter(boat) ? boat : null;
+    };
+
+    say(bot, 'boat');
+    await flush();
+
+    assert.equal(searchFilter(boat), true);
+    assert.equal(
+        searchFilter({ name: 'oak_boat', position: vec(10, 64, 5), passengers: [{}] }),
+        true,
+    );
+    assert.equal(
+        searchFilter({ name: 'bamboo_raft', position: vec(10, 64, 5), passengers: [] }),
+        true,
+    );
+    assert.equal(
+        searchFilter({ name: 'oak_boat', position: vec(50, 64, 0), passengers: [] }),
+        false,
+    );
+    assert.equal(
+        searchFilter({ name: 'oak_boat', position: vec(10, 64, 5), passengers: [{}, {}] }),
+        false,
+    );
+    assert.equal(
+        searchFilter({ name: 'oak_chest_boat', position: vec(10, 64, 5), passengers: [{}] }),
+        false,
+    );
+    assert.equal(
+        searchFilter({ name: 'bamboo_chest_raft', position: vec(10, 64, 5), passengers: [{}] }),
+        false,
+    );
+    assert.equal(searchFilter({ name: 'pig', position: vec(10, 64, 5) }), false);
+
+    const goal = bot.pathfinder.goto.mock.calls[0].arguments[0];
+    assert.ok(goal instanceof GoalNear);
+    assert.deepEqual([goal.x, goal.y, goal.z, goal.range], [10, 64, 5, 2]);
+    assert.equal(bot.mount.mock.callCount(), 1);
+    assert.deepEqual(bot.mount.mock.calls[0].arguments, [boat]);
+    assert.deepEqual(bot.chatMessages, ['I got into the boat.']);
+});
+
+test('boat reports when no boat is found within 32 blocks', async () => {
+    const bot = loadSharedBot();
+    say(bot, 'boat');
+    await flush();
+    assert.deepEqual(bot.chatMessages, ['I cannot find a boat within 32 blocks.']);
+    assert.equal(bot.mount.mock.callCount(), 0);
+});
+
+test('boat refuses to run while sleeping', async () => {
+    const botSleeping = loadSharedBot();
+    botSleeping.isSleeping = true;
+    say(botSleeping, 'boat');
+    await flush();
+    assert.deepEqual(botSleeping.chatMessages, [
+        'I cannot get into a boat while sleeping.',
+    ]);
+});
+
+test('boat prioritizes the boat the player is sitting in', async () => {
+    const bot = loadSharedBot();
+    const playerBoat = { name: 'oak_boat', position: vec(1, 64, 0), passengers: [{}] };
+    const player = addPlayer(bot, 'Steve', vec(1, 64, 0));
+    player.vehicle = playerBoat;
+
+    say(bot, 'boat', 'Steve');
+    await flush();
+
+    assert.equal(bot.pathfinder.goto.mock.callCount(), 0);
+    assert.equal(bot.mount.mock.callCount(), 1);
+    assert.deepEqual(bot.mount.mock.calls[0].arguments, [playerBoat]);
+    assert.deepEqual(bot.chatMessages, ['I got into the boat.']);
+});
+
+test('boat reports when player boat is already full', async () => {
+    const bot = loadSharedBot();
+    const fullBoat = { name: 'oak_chest_boat', position: vec(1, 64, 0), passengers: [{}] };
+    const player = addPlayer(bot, 'Steve', vec(1, 64, 0));
+    player.vehicle = fullBoat;
+
+    say(bot, 'boat', 'Steve');
+    await flush();
+
+    assert.deepEqual(bot.chatMessages, ['Your boat is already full.']);
+    assert.equal(bot.mount.mock.callCount(), 0);
+});
+
+test('portal walks into bottom nether_portal block and waits for teleportation', async () => {
+    const bot = loadSharedBot();
+    const upperPortal = { name: 'nether_portal', position: vec(6, 66, 2) };
+    const lowerPortal = { name: 'nether_portal', position: vec(6, 65, 2) };
+    const obsidianBase = { name: 'obsidian', position: vec(6, 64, 2) };
+
+    let searchOptions;
+    bot.findBlock = (options) => {
+        searchOptions = options;
+        return upperPortal;
+    };
+    bot.blockAt = (pos) => {
+        if (pos.x === 6 && pos.y === 66 && pos.z === 2) return upperPortal;
+        if (pos.x === 6 && pos.y === 65 && pos.z === 2) return lowerPortal;
+        if (pos.x === 6 && pos.y === 64 && pos.z === 2) return obsidianBase;
+        return null;
+    };
+
+    say(bot, '   PORTAL   ');
+    await flush();
+
+    assert.equal(searchOptions.maxDistance, 32);
+    assert.equal(searchOptions.matching(upperPortal), true);
+    assert.equal(searchOptions.matching(obsidianBase), false);
+
+    const goal = bot.pathfinder.goto.mock.calls[0].arguments[0];
+    assert.ok(goal instanceof GoalBlock);
+    assert.deepEqual([goal.x, goal.y, goal.z], [6, 65, 2]);
+    assert.deepEqual(bot.chatMessages, ['Entering the Nether portal...']);
+
+    bot.emit('respawn');
+    await flush();
+
+    assert.deepEqual(bot.chatMessages, [
+        'Entering the Nether portal...',
+        'I went through the Nether portal.',
+    ]);
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+});
+
+test('portal refuses to run while sleeping and times out if no teleport occurs', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bot = loadSharedBot();
+    bot.isSleeping = true;
+    say(bot, 'portal');
+    await flush();
+    assert.deepEqual(bot.chatMessages, ['I cannot enter a portal while sleeping.']);
+
+    bot.isSleeping = false;
+    bot.chatMessages.length = 0;
+    bot.findBlock = () => ({ name: 'nether_portal', position: vec(4, 64, 4) });
+
+    say(bot, 'portal');
+    await flush();
+    t.mock.timers.tick(15000);
+    await flush();
+
+    assert.deepEqual(bot.chatMessages, [
+        'Entering the Nether portal...',
+        'Portal teleportation timed out.',
+    ]);
+});
+
+test('portal is interrupted by another command while waiting to teleport', async () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+    bot.findBlock = () => ({ name: 'nether_portal', position: vec(4, 64, 4) });
+
+    say(bot, 'portal');
+    await flush();
+    say(bot, 'come');
+    bot.emit('respawn');
+    await flush();
+
+    assert.deepEqual(bot.chatMessages, [
+        'Entering the Nether portal...',
+        'Coming to Steve.',
+    ]);
+});
+
+test('help lists all shared commands in chat and has no aliases', () => {
+    const bot = loadSharedBot();
+    say(bot, '   HELP   ');
+    say(bot, 'help me');
+    say(bot, '!help');
+    say(bot, 'commands');
+
+    assert.deepEqual(bot.chatMessages, [
+        'Commands: come, follow, stop follow, sleep, give, boat, cart, portal, inventory, help',
+    ]);
+});
+
+test('help works while sleeping or printing inventory without interrupting active tasks', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bot = loadSharedBot();
+    addPlayer(bot);
+
+    bot.inventory.slots = [
+        null,
+        ...Array.from({ length: 36 }, (_, i) => ({
+            name: `item_${i}`,
+            displayName: `Item Number ${i}`,
+            count: 64,
+        })),
+    ];
+
+    say(bot, 'follow');
+    say(bot, 'inventory');
+    const goalCount = bot.pathfinder.goals.length;
+    bot.isSleeping = true;
+
+    say(bot, 'help');
+
+    assert.equal(bot.wake.mock.callCount(), 0);
+    assert.equal(bot.pathfinder.goals.length, goalCount);
+    assert.match(bot.chatMessages.at(-1), /^Commands: /);
+
+    const chatCountAfterHelp = bot.chatMessages.length;
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.equal(bot.chatMessages.length, chatCountAfterHelp + 1);
+});
+
+test('cart walks to a nearby empty minecart and mounts it', async () => {
+    const bot = loadSharedBot();
+    const cart = { name: 'minecart', position: vec(8, 64, 3), passengers: [] };
+    let searchFilter;
+    bot.nearestEntity = (filter) => {
+        searchFilter = filter;
+        return filter(cart) ? cart : null;
+    };
+
+    say(bot, 'cart');
+    await flush();
+
+    assert.equal(searchFilter(cart), true);
+    assert.equal(
+        searchFilter({ name: 'minecart', position: vec(8, 64, 3), passengers: [{}] }),
+        false,
+    );
+    assert.equal(
+        searchFilter({ name: 'chest_minecart', position: vec(8, 64, 3), passengers: [] }),
+        false,
+    );
+    assert.equal(
+        searchFilter({ name: 'minecart', position: vec(40, 64, 0), passengers: [] }),
+        false,
+    );
+
+    const goal = bot.pathfinder.goto.mock.calls[0].arguments[0];
+    assert.ok(goal instanceof GoalNear);
+    assert.deepEqual([goal.x, goal.y, goal.z, goal.range], [8, 64, 3, 2]);
+    assert.equal(bot.mount.mock.callCount(), 1);
+    assert.deepEqual(bot.mount.mock.calls[0].arguments, [cart]);
+    assert.deepEqual(bot.chatMessages, ['I got into the minecart.']);
+});
+
+test('cart refuses while sleeping and reports when no minecart is found', async () => {
+    const bot = loadSharedBot();
+    bot.isSleeping = true;
+    say(bot, 'cart');
+    await flush();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot get into a minecart while sleeping.',
+    ]);
+
+    bot.isSleeping = false;
+    bot.chatMessages.length = 0;
+    say(bot, 'cart');
+    await flush();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a minecart within 32 blocks.',
+    ]);
+});

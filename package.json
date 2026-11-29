@@ -1,0 +1,17 @@
+{
+  "name": "minecraft-bots",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Specialized Minecraft Mineflayer bots",
+  "scripts": {
+    "start:lumberjack": "node lumberjack-bot/index.js",
+    "start:miner": "node miner-bot/index.js",
+    "start:terrain": "node terrain-bot/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "mineflayer": "^4.39.0",
+    "mineflayer-auto-eat": "^5.0.3",
+    "mineflayer-pathfinder": "^2.4.5"
+  }
+}

@@ -1,0 +1,1735 @@
+'use strict';
+
+const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
+const Vec3 = require('vec3').Vec3 || require('vec3');
+
+/**
+ * Finite State Machine (FSM) States for the Autonomous Mining Module.
+ */
+const MinerState = Object.freeze({
+    IDLE: 'IDLE',
+    PRE_CHECK: 'PRE_CHECK',
+    ADJUST_ELEVATION: 'ADJUST_ELEVATION',
+    SCANNING: 'SCANNING',
+    MINING_ORES: 'MINING_ORES',
+    RETURN_TO_ANCHOR: 'RETURN_TO_ANCHOR',
+    DIG_CORRIDOR: 'DIG_CORRIDOR',
+    PLACE_TORCH: 'PLACE_TORCH',
+    EMERGENCY_STOP: 'EMERGENCY_STOP',
+});
+
+/**
+ * Default configuration constants.
+ */
+const DEFAULT_CONFIG = Object.freeze({
+    scanRadius: 30,
+    corridorLength: 30,
+    debrisTargetY: 15,
+    torchInterval: 7, // Place torch every 7 blocks (within 6-8 blocks requirement)
+    maxOresPerCycle: 64,
+    forwardHazardRange: 3, // Inspect 2-3 blocks ahead/up/down
+    mobDangerRadius: 8, // Hostile entity proximity threshold (blocks)
+    dropCollectDelayMs: 350, // Wait time at mined block to collect item drops
+    stepDelayMs: 50,
+    autoChat: false, // In the main bot, chat commands are routed centrally by index.js
+    valuableOres: [
+        'coal_ore',
+        'deepslate_coal_ore',
+        'iron_ore',
+        'deepslate_iron_ore',
+        'copper_ore',
+        'deepslate_copper_ore',
+        'gold_ore',
+        'deepslate_gold_ore',
+        'redstone_ore',
+        'deepslate_redstone_ore',
+        'emerald_ore',
+        'deepslate_emerald_ore',
+        'lapis_ore',
+        'deepslate_lapis_ore',
+        'diamond_ore',
+        'deepslate_diamond_ore',
+        'nether_gold_ore',
+        'nether_quartz_ore',
+        'ancient_debris',
+    ],
+    shovelBlocks: new Set([
+        'dirt',
+        'coarse_dirt',
+        'rooted_dirt',
+        'grass_block',
+        'podzol',
+        'mycelium',
+        'sand',
+        'red_sand',
+        'gravel',
+        'clay',
+        'soul_sand',
+        'soul_soil',
+        'mud',
+        'farmland',
+        'dirt_path',
+        'snow',
+        'snow_block',
+        'powder_snow',
+    ]),
+    fluidBlocks: new Set([
+        'lava',
+        'flowing_lava',
+        'water',
+        'flowing_water',
+        'bubble_column',
+    ]),
+    hostileMobNames: new Set([
+        'zombie',
+        'zombie_villager',
+        'husk',
+        'drowned',
+        'skeleton',
+        'stray',
+        'bogged',
+        'creeper',
+        'spider',
+        'cave_spider',
+        'enderman',
+        'witch',
+        'slime',
+        'warden',
+        'silverfish',
+        'endermite',
+        'phantom',
+        'Vindicator',
+        'vindicator',
+        'pillager',
+        'evoker',
+        'ravager',
+        'vex',
+        'blaze',
+        'ghast',
+        'magma_cube',
+        'hoglin',
+        'zoglin',
+        'piglin_brute',
+        'wither_skeleton',
+        'guardian',
+        'elder_guardian',
+        'shulker',
+    ]),
+    toolTierOrder: [
+        'netherite',
+        'diamond',
+        'iron',
+        'stone',
+        'golden',
+        'wooden',
+    ],
+    highTierPickaxes: new Set(['netherite_pickaxe', 'diamond_pickaxe']),
+});
+
+/**
+ * Supported ore filter keys and their corresponding Minecraft block names.
+ */
+const ORE_FILTER_MAP = Object.freeze({
+    gold: ['gold_ore', 'deepslate_gold_ore', 'nether_gold_ore'],
+    iron: ['iron_ore', 'deepslate_iron_ore'],
+    coal: ['coal_ore', 'deepslate_coal_ore'],
+    diamond: ['diamond_ore', 'deepslate_diamond_ore'],
+    debris: ['ancient_debris'],
+});
+
+const ORE_FILTER_ALIASES = Object.freeze({
+    ancient_debris: 'debris',
+    'ancient debris': 'debris',
+});
+
+function normalizeOreFilterKey(rawKey) {
+    const cleaned = String(rawKey).trim().toLowerCase().replace(/\s+/g, ' ');
+    return ORE_FILTER_ALIASES[cleaned] || cleaned;
+}
+
+/**
+ * AutonomousMiner implements the FSM and safety policies for prospecting and corridor excavation.
+ */
+class AutonomousMiner {
+    /**
+     * @param {import('mineflayer').Bot} bot
+     * @param {Partial<typeof DEFAULT_CONFIG>} [customConfig]
+     */
+    constructor(bot, customConfig = {}) {
+        this.bot = bot;
+        this.config = { ...DEFAULT_CONFIG, ...customConfig };
+
+        /** @type {string} */
+        this.state = MinerState.IDLE;
+
+        /** @type {boolean} */
+        this.active = false;
+
+        /** @type {string | null} */
+        this.targetOreFilter = null;
+
+        /** @type {string[]} */
+        this.targetOres = [...this.config.valuableOres];
+
+        /** @type {Vec3 | null} */
+        this.anchorPos = null;
+
+        /** @type {Vec3} */
+        this.miningVector = new Vec3(0, 0, -1);
+
+        /** @type {Vec3[]} */
+        this.oreQueue = [];
+
+        /** @type {'ORES_FOUND' | 'NO_ORES'} */
+        this.cycleMode = 'NO_ORES';
+
+        /** @type {number} */
+        this.corridorStepsCompleted = 0;
+
+        /** @type {number} */
+        this.blocksSinceLastTorch = 0;
+
+        /** @type {string} */
+        this.postTorchState = MinerState.SCANNING;
+
+        /** @type {string | null} */
+        this.abortReason = null;
+
+        /** @type {AbortController | null} */
+        this.abortController = null;
+
+        this._onPhysicsTick = this._onPhysicsTick.bind(this);
+        this._onChat = this._onChat.bind(this);
+        this._onInventoryChange = this._onInventoryChange.bind(this);
+    }
+
+    /**
+     * Initializes plugins and binds command/watchdog listeners.
+     */
+    init() {
+        if (!this.bot.pathfinder && typeof pathfinder === 'function') {
+            this.bot.loadPlugin(pathfinder);
+        }
+
+        if (this.bot.registry) {
+            this._patchRegistryMaterials();
+        }
+        if (typeof this.bot.once === 'function') {
+            this.bot.once('spawn', () => this._patchRegistryMaterials());
+        }
+
+        if (this.config.autoChat && typeof this.bot.on === 'function') {
+            this.bot.on('chat', this._onChat);
+        }
+        if (typeof this.bot.on === 'function') {
+            this.bot.on('physicsTick', this._onPhysicsTick);
+        }
+        if (this.bot.inventory && typeof this.bot.inventory.on === 'function') {
+            this.bot.inventory.on('updateSlot', this._onInventoryChange);
+        }
+    }
+
+    /**
+     * Cleans up event listeners when unloading the plugin.
+     */
+    dispose() {
+        this.stop('Module unloaded.');
+        if (typeof this.bot.removeListener === 'function') {
+            if (this.config.autoChat) {
+                this.bot.removeListener('chat', this._onChat);
+            }
+            this.bot.removeListener('physicsTick', this._onPhysicsTick);
+        }
+        if (
+            this.bot.inventory &&
+            typeof this.bot.inventory.removeListener === 'function'
+        ) {
+            this.bot.inventory.removeListener(
+                'updateSlot',
+                this._onInventoryChange,
+            );
+        }
+    }
+
+    /**
+     * Handles chat commands: `!mine start [ore]` and `!mine stop`.
+     * @param {string} username
+     * @param {string} message
+     */
+    _onChat(username, message) {
+        if (username === this.bot.username) return;
+        const trimmed = message.trim();
+        const parts = trimmed.split(/\s+/);
+        if (parts.length === 0) return;
+
+        const command = parts[0].toLowerCase();
+        const subCommand = parts[1]?.toLowerCase();
+
+        if (command === '!mine' && subCommand === 'start') {
+            if (this.active) {
+                this.bot.chat('[Miner] Autonomous mining is already running.');
+                return;
+            }
+
+            let oreKey = null;
+            if (parts.length > 2) {
+                const rawOreKey = parts.slice(2).join(' ');
+                oreKey = normalizeOreFilterKey(rawOreKey);
+                if (!ORE_FILTER_MAP[oreKey]) {
+                    const validKeys = Object.keys(ORE_FILTER_MAP).join(', ');
+                    this.bot.chat(
+                        `[Miner] Unknown ore filter: "${rawOreKey}". Valid keys: ${validKeys}.`,
+                    );
+                    return;
+                }
+            }
+
+            this.start(oreKey).catch((err) => {
+                this._triggerEmergencyStop(
+                    `Unhandled runtime error: ${err.message}`,
+                );
+            });
+        } else if (command === '!mine' && subCommand === 'stop') {
+            if (!this.active) {
+                this.bot.chat(
+                    '[Miner] Autonomous mining is not currently active.',
+                );
+                return;
+            }
+            this.stop('Manual stop requested via !mine stop.');
+        }
+    }
+
+    /**
+     * Continuous tick-level watchdog for hazards and tool/torch depletion.
+     */
+    _onPhysicsTick() {
+        if (
+            !this.active ||
+            this.state === MinerState.IDLE ||
+            this.state === MinerState.PRE_CHECK
+        ) {
+            return;
+        }
+
+        // 1. Runtime Depletion Check
+        const depletedItem = this._checkRuntimeDepletion();
+        if (depletedItem) {
+            this._triggerDepletionHalt(depletedItem);
+            return;
+        }
+
+        // 2. Continuous Hazard Detection (Lava, Water, Hostile Mobs)
+        const hazard = this._detectHazards();
+        if (hazard) {
+            this._triggerHazardEmergency(hazard);
+        }
+    }
+
+    /**
+     * Immediate inventory slot change listener to catch broken tools or exhausted torches instantly.
+     */
+    _onInventoryChange() {
+        if (
+            !this.active ||
+            this.state === MinerState.IDLE ||
+            this.state === MinerState.PRE_CHECK
+        ) {
+            return;
+        }
+        const depletedItem = this._checkRuntimeDepletion();
+        if (depletedItem) {
+            this._triggerDepletionHalt(depletedItem);
+        }
+    }
+
+    /**
+     * Transitions the FSM to a new state.
+     * @param {string} nextState
+     */
+    _transition(nextState) {
+        if (
+            this.state === MinerState.EMERGENCY_STOP &&
+            nextState !== MinerState.IDLE
+        ) {
+            return; // Lock out transitions once EMERGENCY_STOP is triggered
+        }
+        this.state = nextState;
+    }
+
+    /**
+     * Starts the autonomous mining FSM loop with an optional ore filter.
+     * @param {string | null} [oreFilterKey=null]
+     */
+    async start(oreFilterKey = null) {
+        if (oreFilterKey !== null && oreFilterKey !== undefined) {
+            const normalizedKey = normalizeOreFilterKey(oreFilterKey);
+            if (!ORE_FILTER_MAP[normalizedKey]) {
+                const validKeys = Object.keys(ORE_FILTER_MAP).join(', ');
+                this.bot.chat(
+                    `[Miner] Unknown ore filter: "${oreFilterKey}". Valid keys: ${validKeys}.`,
+                );
+                return;
+            }
+            this.targetOreFilter = normalizedKey;
+            this.targetOres = ORE_FILTER_MAP[normalizedKey];
+        } else {
+            this.targetOreFilter = null;
+            this.targetOres = [...this.config.valuableOres];
+        }
+
+        this.active = true;
+        this.abortReason = null;
+        this.abortController = new AbortController();
+        this._elevationAnnounced = false;
+        this._transition(MinerState.PRE_CHECK);
+
+        // Lock in cardinal mining vector from current bot orientation
+        const currentYaw = this.bot.entity?.yaw || 0;
+        this.miningVector = this._getCardinalDirection(currentYaw);
+        this._configurePathfinderMovements();
+
+        // Execute FSM Main Loop
+        while (
+            this.active &&
+            this.state !== MinerState.IDLE &&
+            this.state !== MinerState.EMERGENCY_STOP
+        ) {
+            try {
+                switch (this.state) {
+                    case MinerState.PRE_CHECK:
+                        await this._handlePreCheckState();
+                        break;
+
+                    case MinerState.ADJUST_ELEVATION:
+                        await this._handleAdjustElevationState();
+                        break;
+
+                    case MinerState.SCANNING:
+                        await this._handleScanningState();
+                        break;
+
+                    case MinerState.MINING_ORES:
+                        await this._handleMiningOresState();
+                        break;
+
+                    case MinerState.RETURN_TO_ANCHOR:
+                        await this._handleReturnToAnchorState();
+                        break;
+
+                    case MinerState.DIG_CORRIDOR:
+                        await this._handleDigCorridorState();
+                        break;
+
+                    case MinerState.PLACE_TORCH:
+                        await this._handlePlaceTorchState();
+                        break;
+
+                    default:
+                        this.stop(`Unknown state: ${this.state}`);
+                        break;
+                }
+            } catch (err) {
+                if (!this.active || this.state === MinerState.EMERGENCY_STOP) {
+                    break;
+                }
+                this._triggerEmergencyStop(
+                    `Execution error in state ${this.state}: ${err.message}`,
+                );
+                break;
+            }
+
+            await this._sleep(this.config.stepDelayMs);
+        }
+
+        if (this.state === MinerState.EMERGENCY_STOP) {
+            this._transition(MinerState.IDLE);
+        }
+    }
+
+    /**
+     * Gracefully stops all bot actions and resets to IDLE.
+     * @param {string} [reason]
+     */
+    stop(reason = 'Stopped.') {
+        if (!this.active && this.state === MinerState.IDLE) {
+            return;
+        }
+        this.active = false;
+        this.abortReason = reason;
+        if (this.abortController) {
+            this.abortController.abort();
+        }
+        this._haltPhysicalActions();
+        this._transition(MinerState.IDLE);
+        this.bot.chat(`[Miner] Halted: ${reason}`);
+    }
+
+    /**
+     * Immediately stops digging, pathfinding, and movement controls.
+     */
+    _haltPhysicalActions() {
+        try {
+            if (typeof this.bot.stopDigging === 'function') {
+                this.bot.stopDigging();
+            }
+        } catch (_) {
+            // Ignore if not currently digging
+        }
+        try {
+            if (this.bot.pathfinder) {
+                if (typeof this.bot.pathfinder.setGoal === 'function') {
+                    this.bot.pathfinder.setGoal(null);
+                }
+                if (typeof this.bot.pathfinder.stop === 'function') {
+                    this.bot.pathfinder.stop();
+                }
+            }
+        } catch (_) {
+            // Ignore pathfinder stop errors
+        }
+        if (typeof this.bot.clearControlStates === 'function') {
+            this.bot.clearControlStates();
+        }
+    }
+
+    // ===========================================================================
+    // STATE HANDLERS
+    // ===========================================================================
+
+    /**
+     * State 1: PRE_CHECK
+     * Verifies at least 1 pickaxe, 1 shovel, and 1 torch exist in inventory.
+     */
+    async _handlePreCheckState() {
+        const missing = [];
+        const pickaxes = this._getTools('pickaxe');
+        if (pickaxes.length === 0) {
+            missing.push('pickaxe');
+        } else if (
+            this.targetOreFilter === 'debris' &&
+            !this._hasHighTierPickaxe()
+        ) {
+            missing.push('diamond or netherite pickaxe');
+        }
+        if (this._getTools('shovel').length === 0) missing.push('shovel');
+        if (this._getTorchCount() === 0) missing.push('torch');
+
+        if (missing.length > 0) {
+            this.active = false;
+            this._transition(MinerState.IDLE);
+            this.bot.chat(
+                `[Miner] Pre-flight check failed! Missing required items: ${missing.join(', ')}. Aborting.`,
+            );
+            return;
+        }
+
+        const filterMsg = this.targetOreFilter
+            ? `Target ore filter: [${this.targetOreFilter}] (${this.targetOres.join(', ')}).`
+            : 'Target ore filter: [all valuable ores].';
+        this.bot.chat(
+            `[Miner] Pre-flight check passed. Starting autonomous mining heading (${this.miningVector.x}, ${this.miningVector.z}). ${filterMsg}`,
+        );
+
+        if (this._needsDebrisElevationAdjustment()) {
+            this.blocksSinceLastTorch = 0;
+            this._transition(MinerState.ADJUST_ELEVATION);
+        } else {
+            this._transition(MinerState.SCANNING);
+        }
+    }
+
+    /**
+     * Checks whether the bot should staircase to `config.debrisTargetY` (Y = 15) before mining debris.
+     * @returns {boolean}
+     */
+    _needsDebrisElevationAdjustment() {
+        if (this.targetOreFilter !== 'debris') return false;
+        const entityPos = this.bot.entity?.position;
+        if (!entityPos) return false;
+        const currentY = entityPos.floored
+            ? entityPos.floored().y
+            : Math.floor(entityPos.y);
+        return currentY !== this.config.debrisTargetY;
+    }
+
+    /**
+     * State 1b: ADJUST_ELEVATION
+     * Safely staircases (1 forward, 1 down/up) to `config.debrisTargetY` (Y = 15) before corridor mining.
+     */
+    async _handleAdjustElevationState() {
+        const targetY = this.config.debrisTargetY;
+        let stuckAttempts = 0;
+
+        while (this.active && this.state === MinerState.ADJUST_ELEVATION) {
+            this._assertSafeToContinue();
+
+            const entityPos = this.bot.entity?.position || new Vec3(0, targetY, 0);
+            const currentFootPos = entityPos.floored
+                ? entityPos.floored()
+                : new Vec3(
+                      Math.floor(entityPos.x),
+                      Math.floor(entityPos.y),
+                      Math.floor(entityPos.z),
+                  );
+
+            if (currentFootPos.y === targetY) {
+                this._elevationAnnounced = false;
+                this.bot.chat(
+                    `[Miner] Reached target elevation Y=${targetY}.`,
+                );
+                this._transition(MinerState.SCANNING);
+                return;
+            }
+
+            if (!this._elevationAnnounced) {
+                this._elevationAnnounced = true;
+                this.bot.chat(
+                    `[Miner] Adjusting elevation from Y=${currentFootPos.y} to Y=${targetY} before corridor mining.`,
+                );
+            }
+
+            const dy = currentFootPos.y > targetY ? -1 : 1;
+            const nextFootPos = new Vec3(
+                currentFootPos.x + this.miningVector.x,
+                currentFootPos.y + dy,
+                currentFootPos.z + this.miningVector.z,
+            );
+            const nextHeadPos = new Vec3(
+                nextFootPos.x,
+                nextFootPos.y + 1,
+                nextFootPos.z,
+            );
+            const nextFloorPos = new Vec3(
+                nextFootPos.x,
+                nextFootPos.y - 1,
+                nextFootPos.z,
+            );
+            // Clearance block needed to step down (in front of current head) or jump up (above current head)
+            const clearancePos =
+                dy === -1
+                    ? new Vec3(nextFootPos.x, nextFootPos.y + 2, nextFootPos.z)
+                    : new Vec3(
+                          currentFootPos.x,
+                          currentFootPos.y + 2,
+                          currentFootPos.z,
+                      );
+
+            const stepBlocks = [clearancePos, nextHeadPos, nextFootPos];
+            for (const pos of stepBlocks) {
+                if (this._hasAdjacentFluid(pos)) {
+                    const fluidHazard = this._findAdjacentFluidDetails(pos) || {
+                        type: 'FLUID',
+                        name: 'water/lava',
+                        position: pos,
+                    };
+                    this._triggerHazardEmergency(fluidHazard);
+                    return;
+                }
+            }
+
+            const floorBlock = this.bot.blockAt(nextFloorPos);
+            if (
+                !floorBlock ||
+                floorBlock.boundingBox === 'empty' ||
+                this.config.fluidBlocks.has(floorBlock.name)
+            ) {
+                this._triggerHazardEmergency({
+                    type: 'FLOOR_HAZARD',
+                    name: floorBlock ? floorBlock.name : 'void',
+                    position: nextFloorPos,
+                });
+                return;
+            }
+
+            await this._excavateStairStep(stepBlocks);
+            this._assertSafeToContinue();
+
+            if (goals && goals.GoalBlock) {
+                const stepGoal = new goals.GoalBlock(
+                    nextFootPos.x,
+                    nextFootPos.y,
+                    nextFootPos.z,
+                );
+                await this._gotoGoalSafely(stepGoal);
+            }
+            this._assertSafeToContinue();
+
+            const afterPos = this.bot.entity?.position || currentFootPos;
+            const afterY = afterPos.floored
+                ? afterPos.floored().y
+                : Math.floor(afterPos.y);
+            if (afterY === currentFootPos.y) {
+                stuckAttempts += 1;
+                if (stuckAttempts >= 3) {
+                    this._triggerEmergencyStop(
+                        `Unable to reach target elevation Y=${targetY}.`,
+                    );
+                    return;
+                }
+            } else {
+                stuckAttempts = 0;
+            }
+
+            this.blocksSinceLastTorch += 1;
+            if (
+                this.blocksSinceLastTorch >= this.config.torchInterval &&
+                afterY !== targetY
+            ) {
+                this.postTorchState = MinerState.ADJUST_ELEVATION;
+                this._transition(MinerState.PLACE_TORCH);
+                return;
+            }
+        }
+    }
+
+    /**
+     * State 2: SCANNING
+     * Scans for valuable ores within a 30-block radius.
+     */
+    async _handleScanningState() {
+        this._assertSafeToContinue();
+
+        const oreBlockIds = this._getOreBlockIds();
+        let foundPositions = [];
+        if (typeof this.bot.findBlocks === 'function') {
+            foundPositions = this.bot.findBlocks({
+                matching: oreBlockIds,
+                maxDistance: this.config.scanRadius,
+                count: this.config.maxOresPerCycle,
+            });
+        }
+
+        // Filter out ores directly adjacent to lava/water to avoid digging into fluids
+        const safeOres = foundPositions.filter(
+            (pos) => !this._hasAdjacentFluid(pos),
+        );
+
+        if (safeOres.length > 0) {
+            // Ore Found Flow:
+            // a. Cache current tunnel anchor position
+            const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+            this.anchorPos = entityPos.floored().clone();
+            this.oreQueue = safeOres;
+            this.cycleMode = 'ORES_FOUND';
+            const filterLabel = this.targetOreFilter
+                ? `${this.targetOreFilter} `
+                : '';
+            this.bot.chat(
+                `[Miner] Found ${safeOres.length} ${filterLabel}ore block(s) within ${this.config.scanRadius}m. Caching anchor at (${this.anchorPos.x}, ${this.anchorPos.y}, ${this.anchorPos.z}).`,
+            );
+            this._transition(MinerState.MINING_ORES);
+        } else {
+            // No Ores Found Flow:
+            if (this._needsDebrisElevationAdjustment()) {
+                this.blocksSinceLastTorch = 0;
+                this._transition(MinerState.ADJUST_ELEVATION);
+                return;
+            }
+            this.cycleMode = 'NO_ORES';
+            this.corridorStepsCompleted = 0;
+            this.blocksSinceLastTorch = 0;
+            const filterLabel = this.targetOreFilter
+                ? `${this.targetOreFilter} `
+                : '';
+            this.bot.chat(
+                `[Miner] No ${filterLabel}ores found within ${this.config.scanRadius}m. Excavating 1x2 corridor for ${this.config.corridorLength} blocks.`,
+            );
+            this._transition(MinerState.DIG_CORRIDOR);
+        }
+    }
+
+    /**
+     * State 3: MINING_ORES
+     * Strictly separates:
+     *   Phase 1: Approach within mining reach (GoalGetToBlock / GoalNear) and full movement halt.
+     *   Phase 2: Tool equip and uninterrupted `bot.dig(block, true)` with pathfinder idle.
+     *   Phase 3: Post-break navigation onto the mined block space (`goals.GoalBlock`) to collect drops.
+     */
+    async _handleMiningOresState() {
+        while (
+            this.oreQueue.length > 0 &&
+            this.active &&
+            this.state === MinerState.MINING_ORES
+        ) {
+            this._assertSafeToContinue();
+
+            // Sort remaining ores by distance to current bot position for efficient vein clearing
+            const currentPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+            this.oreQueue.sort(
+                (a, b) => a.distanceTo(currentPos) - b.distanceTo(currentPos),
+            );
+
+            const targetOrePos = this.oreQueue.shift();
+            const targetBlock = this.bot.blockAt(targetOrePos);
+
+            // Skip if already mined or no longer a target ore
+            const targetOres = this.targetOres || this.config.valuableOres;
+            if (
+                !targetBlock ||
+                !targetOres.includes(targetBlock.name) ||
+                (targetBlock.name === 'ancient_debris' &&
+                    !this._hasHighTierPickaxe())
+            ) {
+                continue;
+            }
+
+            // Inspect target ore neighborhood for hidden fluids before excavating
+            if (this._hasAdjacentFluid(targetOrePos)) {
+                continue;
+            }
+
+            // PHASE 1: Navigate adjacent to the ore block
+            if (!this._canDigFromCurrentPos(targetBlock)) {
+                if (goals && typeof goals.GoalGetToBlock === 'function') {
+                    try {
+                        const adjacentGoal = new goals.GoalGetToBlock(
+                            targetOrePos.x,
+                            targetOrePos.y,
+                            targetOrePos.z,
+                        );
+                        await this._gotoGoalSafely(adjacentGoal);
+                    } catch (_) {
+                        this._assertSafeToContinue();
+                        if (goals.GoalNear) {
+                            const nearGoal = new goals.GoalNear(
+                                targetOrePos.x,
+                                targetOrePos.y,
+                                targetOrePos.z,
+                                2,
+                            );
+                            await this._gotoGoalSafely(nearGoal);
+                        }
+                    }
+                }
+            }
+
+            // Fully stop pathfinder and movement before mining
+            if (this.bot.pathfinder) {
+                this.bot.pathfinder.setGoal(null);
+            }
+            if (typeof this.bot.clearControlStates === 'function') {
+                this.bot.clearControlStates();
+            }
+            await this._waitForBotStable();
+            this._assertSafeToContinue();
+
+            // PHASE 2: Equip pickaxe & break the ore block with pathfinder idle
+            const blockToMine = this.bot.blockAt(targetOrePos);
+            if (
+                blockToMine &&
+                blockToMine.boundingBox !== 'empty' &&
+                targetOres.includes(blockToMine.name)
+            ) {
+                if (this._hasAdjacentFluid(targetOrePos)) {
+                    this._triggerHazardEmergency({
+                        type: 'FLUID',
+                        name: 'adjacent_fluid_at_ore',
+                        position: targetOrePos,
+                    });
+                    return;
+                }
+
+                await this._equipBestToolForBlock(blockToMine);
+                this._assertSafeToContinue();
+
+                const canDig = typeof this.bot.canDigBlock === 'function'
+                    ? this.bot.canDigBlock(blockToMine)
+                    : true;
+                if (canDig && typeof this.bot.dig === 'function') {
+                    await this.bot.dig(blockToMine, true);
+                    this._assertSafeToContinue();
+                }
+            }
+
+            // PHASE 3: Collect drops using GoalBlock
+            const afterMineBlock = this.bot.blockAt(targetOrePos);
+            if (!afterMineBlock || afterMineBlock.boundingBox === 'empty') {
+                const collectPos = this._getSafeDropCollectionPos(targetOrePos);
+                if (collectPos && goals && goals.GoalBlock) {
+                    const collectGoal = new goals.GoalBlock(
+                        collectPos.x,
+                        collectPos.y,
+                        collectPos.z,
+                    );
+                    try {
+                        await this._gotoGoalSafely(collectGoal);
+                    } catch (_) {
+                        // Ignore if pathfinder cannot reach high ceiling pockets
+                    }
+                    if (this.bot.pathfinder) {
+                        this.bot.pathfinder.setGoal(null);
+                    }
+                    if (typeof this.bot.clearControlStates === 'function') {
+                        this.bot.clearControlStates();
+                    }
+                }
+            }
+
+            await this._sleep(this.config.dropCollectDelayMs);
+            this._assertSafeToContinue();
+        }
+
+        if (this.active && this.state === MinerState.MINING_ORES) {
+            this._transition(MinerState.RETURN_TO_ANCHOR);
+        }
+    }
+
+    /**
+     * State 4: RETURN_TO_ANCHOR
+     * Pathfinds back to cached tunnel anchor position after clearing all detected ores.
+     */
+    async _handleReturnToAnchorState() {
+        this._assertSafeToContinue();
+
+        if (!this.anchorPos) {
+            const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+            this.anchorPos = entityPos.floored().clone();
+        }
+
+        this.bot.chat(
+            `[Miner] Returning to tunnel anchor (${this.anchorPos.x}, ${this.anchorPos.y}, ${this.anchorPos.z}).`,
+        );
+
+        if (goals && goals.GoalBlock) {
+            const anchorGoal = new goals.GoalBlock(
+                this.anchorPos.x,
+                this.anchorPos.y,
+                this.anchorPos.z,
+            );
+            await this._gotoGoalSafely(anchorGoal);
+        }
+        this._assertSafeToContinue();
+
+        // Restore look orientation along the primary mining vector
+        if (this.bot.entity && typeof this.bot.lookAt === 'function') {
+            const lookTarget = this.bot.entity.position.offset(
+                this.miningVector.x,
+                this.bot.entity.height || 1.6,
+                this.miningVector.z,
+            );
+            await this.bot.lookAt(lookTarget, true).catch(() => {});
+        }
+
+        // Prepare to excavate the 1x2 corridor forward
+        this.corridorStepsCompleted = 0;
+        this.blocksSinceLastTorch = 0;
+        this._transition(MinerState.DIG_CORRIDOR);
+    }
+
+    /**
+     * State 5: DIG_CORRIDOR
+     * Excavates a 1x2 corridor forward by `config.corridorLength` blocks along `this.miningVector`.
+     */
+    async _handleDigCorridorState() {
+        while (
+            this.corridorStepsCompleted < this.config.corridorLength &&
+            this.active &&
+            this.state === MinerState.DIG_CORRIDOR
+        ) {
+            this._assertSafeToContinue();
+
+            const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+            const currentFootPos = entityPos.floored ? entityPos.floored() : entityPos;
+            const nextFootPos = new Vec3(
+                currentFootPos.x + this.miningVector.x,
+                currentFootPos.y,
+                currentFootPos.z + this.miningVector.z,
+            );
+            const nextHeadPos = new Vec3(nextFootPos.x, nextFootPos.y + 1, nextFootPos.z);
+            const nextFloorPos = new Vec3(nextFootPos.x, nextFootPos.y - 1, nextFootPos.z);
+
+            // Verify next column does not expose fluids before digging
+            if (
+                this._hasAdjacentFluid(nextFootPos) ||
+                this._hasAdjacentFluid(nextHeadPos)
+            ) {
+                const fluidHazard =
+                    this._findAdjacentFluidDetails(nextFootPos) ||
+                    this._findAdjacentFluidDetails(nextHeadPos) || {
+                        type: 'FLUID',
+                        name: 'water/lava',
+                        position: nextFootPos,
+                    };
+                this._triggerHazardEmergency(fluidHazard);
+                return;
+            }
+
+            // Verify solid floor exists beneath the next step
+            const floorBlock = this.bot.blockAt(nextFloorPos);
+            if (
+                !floorBlock ||
+                floorBlock.boundingBox === 'empty' ||
+                this.config.fluidBlocks.has(floorBlock.name)
+            ) {
+                this._triggerHazardEmergency({
+                    type: 'FLOOR_HAZARD',
+                    name: floorBlock ? floorBlock.name : 'void',
+                    position: nextFloorPos,
+                });
+                return;
+            }
+
+            // Excavate upper (head) and lower (foot) blocks
+            await this._excavateCorridorSlice(nextFootPos, nextHeadPos);
+            this._assertSafeToContinue();
+
+            // Advance 1 block forward into the cleared 1x2 slice
+            if (goals && goals.GoalBlock) {
+                const stepGoal = new goals.GoalBlock(
+                    nextFootPos.x,
+                    nextFootPos.y,
+                    nextFootPos.z,
+                );
+                await this._gotoGoalSafely(stepGoal);
+            }
+            this._assertSafeToContinue();
+
+            this.corridorStepsCompleted += 1;
+            this.blocksSinceLastTorch += 1;
+
+            // Check if an interval torch placement is due (every 6-8 blocks in NO_ORES flow)
+            if (
+                this.cycleMode === 'NO_ORES' &&
+                this.blocksSinceLastTorch >= this.config.torchInterval &&
+                this.corridorStepsCompleted < this.config.corridorLength
+            ) {
+                this.postTorchState = MinerState.DIG_CORRIDOR;
+                this._transition(MinerState.PLACE_TORCH);
+                return;
+            }
+        }
+
+        // Completed corridor run
+        if (this.active && this.state === MinerState.DIG_CORRIDOR) {
+            if (
+                this.cycleMode === 'ORES_FOUND' ||
+                this.blocksSinceLastTorch > 0
+            ) {
+                this.postTorchState = MinerState.SCANNING;
+                this._transition(MinerState.PLACE_TORCH);
+            } else {
+                this._transition(MinerState.SCANNING);
+            }
+        }
+    }
+
+    /**
+     * State 6: PLACE_TORCH
+     * Places a torch at the bot's current standing position (floor or tunnel wall).
+     */
+    async _handlePlaceTorchState() {
+        this._assertSafeToContinue();
+
+        const items = this.bot.inventory?.items?.() || [];
+        const torchItem = items.find((item) => item.name === 'torch');
+        if (!torchItem) {
+            this._triggerDepletionHalt('torch');
+            return;
+        }
+
+        if (typeof this.bot.equip === 'function') {
+            await this.bot.equip(torchItem, 'hand');
+        }
+
+        const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+        const footPos = entityPos.floored();
+        const placed = await this._tryPlaceTorchAtStandingPos(footPos);
+
+        if (!placed) {
+            this.bot.chat(
+                `[Miner] Warning: Could not find valid surface for torch at (${footPos.x}, ${footPos.y}, ${footPos.z}).`,
+            );
+        }
+
+        this.blocksSinceLastTorch = 0;
+
+        // Verify torch inventory did not drop to 0 after placement
+        const depletedItem = this._checkRuntimeDepletion();
+        if (depletedItem) {
+            this._triggerDepletionHalt(depletedItem);
+            return;
+        }
+
+        this._transition(this.postTorchState || MinerState.SCANNING);
+    }
+
+    // ===========================================================================
+    // EXCAVATION, TORCH & NAVIGATION HELPERS
+    // ===========================================================================
+
+    /**
+     * Excavates a list of positions (top-down) for a staircase step, looping until clear of falling blocks.
+     * @param {Vec3[]} positions
+     */
+    async _excavateStairStep(positions) {
+        let attempts = 0;
+        const maxAttempts = 12;
+
+        if (this.bot.pathfinder) {
+            this.bot.pathfinder.setGoal(null);
+        }
+        if (typeof this.bot.clearControlStates === 'function') {
+            this.bot.clearControlStates();
+        }
+        await this._waitForBotStable();
+
+        while (
+            attempts < maxAttempts &&
+            this.active &&
+            this.state !== MinerState.EMERGENCY_STOP
+        ) {
+            this._assertSafeToContinue();
+
+            let dugAny = false;
+            for (const pos of positions) {
+                const block = this.bot.blockAt(pos);
+                const needsDig =
+                    block &&
+                    block.boundingBox !== 'empty' &&
+                    block.name !== 'torch' &&
+                    block.name !== 'wall_torch';
+                if (!needsDig) continue;
+
+                if (this._hasAdjacentFluid(pos)) {
+                    const hazard = this._findAdjacentFluidDetails(pos) || {
+                        type: 'FLUID',
+                        name: 'water/lava',
+                        position: pos,
+                    };
+                    this._triggerHazardEmergency(hazard);
+                    return;
+                }
+
+                await this._equipBestToolForBlock(block);
+                if (typeof this.bot.dig === 'function') {
+                    await this.bot.dig(block, true);
+                }
+                this._assertSafeToContinue();
+                dugAny = true;
+            }
+
+            if (!dugAny) {
+                break;
+            }
+
+            attempts += 1;
+            await this._sleep(100);
+        }
+    }
+
+    /**
+     * Excavates the 1x2 column at (footPos, headPos), looping until clear of falling blocks.
+     * @param {Vec3} footPos
+     * @param {Vec3} headPos
+     */
+    async _excavateCorridorSlice(footPos, headPos) {
+        let attempts = 0;
+        const maxAttempts = 12;
+
+        if (this.bot.pathfinder) {
+            this.bot.pathfinder.setGoal(null);
+        }
+        if (typeof this.bot.clearControlStates === 'function') {
+            this.bot.clearControlStates();
+        }
+        await this._waitForBotStable();
+
+        while (
+            attempts < maxAttempts &&
+            this.active &&
+            this.state !== MinerState.EMERGENCY_STOP
+        ) {
+            this._assertSafeToContinue();
+
+            const headBlock = this.bot.blockAt(headPos);
+            const footBlock = this.bot.blockAt(footPos);
+
+            const headNeedsDig =
+                headBlock &&
+                headBlock.boundingBox !== 'empty' &&
+                headBlock.name !== 'torch' &&
+                headBlock.name !== 'wall_torch';
+            const footNeedsDig =
+                footBlock &&
+                footBlock.boundingBox !== 'empty' &&
+                footBlock.name !== 'torch' &&
+                footBlock.name !== 'wall_torch';
+
+            if (!headNeedsDig && !footNeedsDig) {
+                break;
+            }
+
+            if (headNeedsDig) {
+                if (this._hasAdjacentFluid(headPos)) {
+                    const hazard = this._findAdjacentFluidDetails(headPos);
+                    this._triggerHazardEmergency(hazard);
+                    return;
+                }
+                await this._equipBestToolForBlock(headBlock);
+                if (typeof this.bot.dig === 'function') {
+                    await this.bot.dig(headBlock, true);
+                }
+                this._assertSafeToContinue();
+            }
+
+            if (footNeedsDig) {
+                const refreshedFoot = this.bot.blockAt(footPos);
+                if (refreshedFoot && refreshedFoot.boundingBox !== 'empty') {
+                    if (this._hasAdjacentFluid(footPos)) {
+                        const hazard = this._findAdjacentFluidDetails(footPos);
+                        this._triggerHazardEmergency(hazard);
+                        return;
+                    }
+                    await this._equipBestToolForBlock(refreshedFoot);
+                    if (typeof this.bot.dig === 'function') {
+                        await this.bot.dig(refreshedFoot, true);
+                    }
+                    this._assertSafeToContinue();
+                }
+            }
+
+            attempts += 1;
+            await this._sleep(100);
+        }
+    }
+
+    /**
+     * Checks if the bot can dig and see `block` from its current standing position without moving.
+     * @param {import('prismarine-block').Block} block
+     * @returns {boolean}
+     */
+    _canDigFromCurrentPos(block) {
+        if (!block || !this.bot.entity || !this.bot.entity.position) return false;
+        const eyePos = this.bot.entity.position.offset(
+            0,
+            this.bot.entity.height || 1.6,
+            0,
+        );
+        const blockCenter = block.position.offset(0.5, 0.5, 0.5);
+        if (eyePos.distanceTo(blockCenter) > 4.2) return false;
+        const canDig = typeof this.bot.canDigBlock === 'function'
+            ? this.bot.canDigBlock(block)
+            : true;
+        const canSee = typeof this.bot.canSeeBlock === 'function'
+            ? this.bot.canSeeBlock(block)
+            : true;
+        return canDig && canSee;
+    }
+
+    /**
+     * Waits briefly until the bot velocity has settled.
+     */
+    async _waitForBotStable() {
+        const maxChecks = 6;
+        for (let i = 0; i < maxChecks; i++) {
+            if (!this.bot.entity) return;
+            const vel = this.bot.entity.velocity || { x: 0, z: 0 };
+            const horizSpeedSq = vel.x * vel.x + vel.z * vel.z;
+            if (this.bot.entity.onGround !== false && horizSpeedSq < 0.005) {
+                return;
+            }
+            await this._sleep(35);
+        }
+    }
+
+    /**
+     * Finds a safe standing block at or directly beneath `orePos` for drop collection.
+     * @param {Vec3} orePos
+     * @returns {Vec3 | null}
+     */
+    _getSafeDropCollectionPos(orePos) {
+        for (let dy = 0; dy >= -3; dy--) {
+            const standPos = orePos.offset(0, dy, 0);
+            const floorPos = standPos.offset(0, -1, 0);
+            const standBlock = this.bot.blockAt(standPos);
+            const floorBlock = this.bot.blockAt(floorPos);
+
+            if (
+                standBlock &&
+                standBlock.boundingBox === 'empty' &&
+                floorBlock &&
+                floorBlock.boundingBox === 'block' &&
+                !this.config.fluidBlocks.has(floorBlock.name)
+            ) {
+                return standPos;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Attempts to place a torch on the floor or adjacent wall at `footPos`.
+     * @param {Vec3} footPos
+     * @returns {Promise<boolean>}
+     */
+    async _tryPlaceTorchAtStandingPos(footPos) {
+        const currentBlock = this.bot.blockAt(footPos);
+        if (
+            currentBlock &&
+            (currentBlock.name === 'torch' ||
+                currentBlock.name === 'wall_torch')
+        ) {
+            return true;
+        }
+
+        const leftX = -this.miningVector.z;
+        const leftZ = this.miningVector.x;
+        const rightX = this.miningVector.z;
+        const rightZ = -this.miningVector.x;
+
+        const candidates = [
+            [new Vec3(footPos.x, footPos.y - 1, footPos.z), new Vec3(0, 1, 0)],
+            [new Vec3(footPos.x + leftX, footPos.y, footPos.z + leftZ), new Vec3(rightX, 0, rightZ)],
+            [new Vec3(footPos.x + rightX, footPos.y, footPos.z + rightZ), new Vec3(leftX, 0, leftZ)],
+            [
+                new Vec3(footPos.x - this.miningVector.x, footPos.y - 1, footPos.z - this.miningVector.z),
+                new Vec3(0, 1, 0),
+            ],
+        ];
+
+        for (const [refPos, faceVec] of candidates) {
+            const refBlock = this.bot.blockAt(refPos);
+            if (refBlock && refBlock.boundingBox === 'block') {
+                try {
+                    if (typeof this.bot.placeBlock === 'function') {
+                        await this.bot.placeBlock(refBlock, faceVec);
+                        return true;
+                    }
+                } catch (_) {
+                    // Try next candidate surface
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Fixes minecraft-data 1.20.5+/1.21+ ore material discrepancy.
+     */
+    _patchRegistryMaterials() {
+        const registry = this.bot.registry;
+        if (!registry || !registry.materials) return;
+
+        const pickaxeMultipliers = registry.materials['mineable/pickaxe'];
+        if (!pickaxeMultipliers) return;
+
+        for (const key of Object.keys(registry.materials)) {
+            if (key.startsWith('incorrect_for_')) {
+                registry.materials[key] = { ...pickaxeMultipliers };
+            }
+        }
+
+        for (const oreName of this.config.valuableOres) {
+            const blockDef = registry.blocksByName?.[oreName];
+            if (blockDef) {
+                blockDef.material = 'mineable/pickaxe';
+            }
+        }
+    }
+
+    /**
+     * Configures mineflayer-pathfinder Movements for safe underground navigation.
+     */
+    _configurePathfinderMovements() {
+        this._patchRegistryMaterials();
+        if (!this.bot.pathfinder) return;
+
+        this.bot.pathfinder.bestHarvestTool = (block) => {
+            if (!block) return null;
+            const category = this.config.shovelBlocks.has(block.name)
+                ? 'shovel'
+                : 'pickaxe';
+            const tools = this._getTools(category);
+            if (tools.length > 0) {
+                return tools[0];
+            }
+
+            const availableTools = this.bot.inventory?.items?.() || [];
+            const effects = this.bot.entity?.effects || {};
+            let fastest = Number.MAX_VALUE;
+            let bestTool = null;
+
+            for (const tool of availableTools) {
+                const enchants = tool?.enchants || [];
+                if (typeof block.digTime === 'function') {
+                    const digTime = block.digTime(
+                        tool ? tool.type : null,
+                        false,
+                        false,
+                        false,
+                        enchants,
+                        effects,
+                    );
+                    if (digTime < fastest) {
+                        fastest = digTime;
+                        bestTool = tool;
+                    }
+                }
+            }
+            return bestTool;
+        };
+
+        if (typeof Movements === 'function') {
+            const movements = new Movements(this.bot);
+            movements.canDig = true;
+            movements.allow1by1towers = false;
+            movements.allowFreeMotion = false;
+            movements.allowParkour = false;
+            movements.allowSprinting = false;
+            movements.dontCreateFlow = true;
+            movements.dontMineUnderFallingBlock = false;
+            if (typeof this.bot.pathfinder.setMovements === 'function') {
+                this.bot.pathfinder.setMovements(movements);
+            }
+        }
+    }
+
+    /**
+     * Wraps pathfinder goto with emergency check awareness.
+     * @param {import('mineflayer-pathfinder').goals.Goal} goal
+     */
+    async _gotoGoalSafely(goal) {
+        this._assertSafeToContinue();
+        if (this.bot.pathfinder && typeof this.bot.pathfinder.goto === 'function') {
+            await this.bot.pathfinder.goto(goal);
+        }
+        this._assertSafeToContinue();
+    }
+
+    // ===========================================================================
+    // SAFETY POLICIES: TOOL/TORCH DEPLETION & HAZARD DETECTION
+    // ===========================================================================
+
+    /**
+     * Checks if any mandatory resource has dropped to 0.
+     * @returns {string | null}
+     */
+    _checkRuntimeDepletion() {
+        if (this._getTools('pickaxe').length === 0) return 'pickaxe';
+        if (
+            this.targetOreFilter === 'debris' &&
+            !this._hasHighTierPickaxe()
+        ) {
+            return 'diamond or netherite pickaxe';
+        }
+        if (this._getTools('shovel').length === 0) return 'shovel';
+        if (this._getTorchCount() === 0) return 'torch';
+        return null;
+    }
+
+    /**
+     * Halts all actions upon tool breakage or torch depletion.
+     * @param {string} depletedResource
+     */
+    _triggerDepletionHalt(depletedResource) {
+        if (this.state === MinerState.EMERGENCY_STOP || !this.active) return;
+        this.active = false;
+        this._transition(MinerState.EMERGENCY_STOP);
+        this._haltPhysicalActions();
+        this.bot.chat(
+            `[Miner] RUNTIME DEPLETION HALT: Out of ${depletedResource} (0 remaining)! Aborting mining command immediately.`,
+        );
+    }
+
+    /**
+     * Inspects forward volume for lava, water, or hostile mobs.
+     * @returns {{ type: string, name: string, position: Vec3 } | null}
+     */
+    _detectHazards() {
+        if (!this.bot.entity || !this.bot.entity.position) return null;
+
+        const botPos = this.bot.entity.position.floored ? this.bot.entity.position.floored() : this.bot.entity.position;
+        const forward = this.miningVector || new Vec3(0, 0, -1);
+        const forwardX = forward.x || 0;
+        const forwardZ = forward.z || 0;
+        const lateralX = -forwardZ;
+        const lateralZ = forwardX;
+        const range = this.config.forwardHazardRange;
+
+        for (let dist = 1; dist <= range; dist++) {
+            for (let dy = -2; dy <= 2; dy++) {
+                for (let lat = -1; lat <= 1; lat++) {
+                    const checkPos = new Vec3(
+                        botPos.x + forwardX * dist + lateralX * lat,
+                        botPos.y + dy,
+                        botPos.z + forwardZ * dist + lateralZ * lat,
+                    );
+
+                    const block = typeof this.bot.blockAt === 'function' ? this.bot.blockAt(checkPos) : null;
+                    if (block && this.config.fluidBlocks.has(block.name)) {
+                        return {
+                            type: block.name.includes('lava')
+                                ? 'LAVA'
+                                : 'WATER',
+                            name: block.name,
+                            position: checkPos,
+                        };
+                    }
+                }
+            }
+        }
+
+        const entities = Object.values(this.bot.entities || {});
+        for (const entity of entities) {
+            if (!entity || entity === this.bot.entity || !entity.position)
+                continue;
+            if (!this._isHostileEntity(entity)) continue;
+
+            const distance = entity.position.distanceTo(
+                this.bot.entity.position,
+            );
+            if (distance <= this.config.mobDangerRadius) {
+                return {
+                    type: 'HOSTILE_MOB',
+                    name: entity.name || entity.displayName || 'hostile_mob',
+                    position: entity.position.floored ? entity.position.floored() : entity.position,
+                };
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Checks whether pos or adjacent neighbors have fluid.
+     * @param {Vec3} pos
+     * @returns {boolean}
+     */
+    _hasAdjacentFluid(pos) {
+        return this._findAdjacentFluidDetails(pos) !== null;
+    }
+
+    /**
+     * Returns fluid hazard details if present.
+     * @param {Vec3} pos
+     * @returns {{ type: string, name: string, position: Vec3 } | null}
+     */
+    _findAdjacentFluidDetails(pos) {
+        const offsets = [
+            [0, 0, 0],
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ];
+
+        for (const [dx, dy, dz] of offsets) {
+            const checkPos = new Vec3(pos.x + dx, pos.y + dy, pos.z + dz);
+            const block = typeof this.bot.blockAt === 'function' ? this.bot.blockAt(checkPos) : null;
+            if (block && this.config.fluidBlocks.has(block.name)) {
+                return {
+                    type: block.name.includes('lava') ? 'LAVA' : 'WATER',
+                    name: block.name,
+                    position: checkPos,
+                };
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Determines whether an entity is hostile.
+     * @param {import('prismarine-entity').Entity} entity
+     * @returns {boolean}
+     */
+    _isHostileEntity(entity) {
+        if (entity.type === 'hostile' || entity.kind === 'Hostile mobs') {
+            return true;
+        }
+        const name = (entity.name || entity.username || '').toLowerCase();
+        return this.config.hostileMobNames.has(name);
+    }
+
+    /**
+     * Triggers hazard emergency stop.
+     * @param {{ type: string, name: string, position: Vec3 }} hazard
+     */
+    _triggerHazardEmergency(hazard) {
+        if (this.state === MinerState.EMERGENCY_STOP || !this.active) return;
+        this.active = false;
+        this._transition(MinerState.EMERGENCY_STOP);
+        this._haltPhysicalActions();
+
+        const { x, y, z } = hazard.position;
+        this.bot.chat(
+            `[Miner] EMERGENCY STOP! Hazard detected: ${hazard.type} (${hazard.name}) at (${x}, ${y}, ${z}). Entering safe idle state.`,
+        );
+    }
+
+    /**
+     * Generic emergency stop.
+     * @param {string} reason
+     */
+    _triggerEmergencyStop(reason) {
+        if (this.state === MinerState.EMERGENCY_STOP || !this.active) return;
+        this.active = false;
+        this._transition(MinerState.EMERGENCY_STOP);
+        this._haltPhysicalActions();
+        this.bot.chat(`[Miner] EMERGENCY STOP: ${reason}`);
+    }
+
+    /**
+     * Assertion check for emergency conditions.
+     */
+    _assertSafeToContinue() {
+        if (!this.active || this.state === MinerState.EMERGENCY_STOP) {
+            throw new Error('Mining operation aborted.');
+        }
+
+        const depleted = this._checkRuntimeDepletion();
+        if (depleted) {
+            this._triggerDepletionHalt(depleted);
+            throw new Error(`Resource depleted: ${depleted}`);
+        }
+
+        const hazard = this._detectHazards();
+        if (hazard) {
+            this._triggerHazardEmergency(hazard);
+            throw new Error(`Hazard detected: ${hazard.type} (${hazard.name})`);
+        }
+    }
+
+    // ===========================================================================
+    // INVENTORY & UTILITY HELPERS
+    // ===========================================================================
+
+    /**
+     * Retrieves all tools of a category sorted from highest tier to lowest.
+     * @param {'pickaxe' | 'shovel'} category
+     */
+    _getTools(category) {
+        const items = this.bot.inventory?.items?.() || [];
+        const suffix = `_${category}`;
+        const matching = items.filter(
+            (item) => item.name && item.name.endsWith(suffix),
+        );
+
+        return matching.sort((a, b) => {
+            const tierA = this.config.toolTierOrder.findIndex((t) =>
+                a.name.startsWith(t),
+            );
+            const tierB = this.config.toolTierOrder.findIndex((t) =>
+                b.name.startsWith(t),
+            );
+            return (tierA === -1 ? 99 : tierA) - (tierB === -1 ? 99 : tierB);
+        });
+    }
+
+    /**
+     * Checks whether the bot holds a diamond or netherite pickaxe required for ancient debris.
+     * @returns {boolean}
+     */
+    _hasHighTierPickaxe() {
+        const pickaxes = this._getTools('pickaxe');
+        return pickaxes.some((item) =>
+            this.config.highTierPickaxes.has(item.name),
+        );
+    }
+
+    /**
+     * Counts total torches in the bot's inventory.
+     * @returns {number}
+     */
+    _getTorchCount() {
+        const items = this.bot.inventory?.items?.() || [];
+        return items
+            .filter((item) => item.name === 'torch')
+            .reduce((sum, item) => sum + (item.count || 1), 0);
+    }
+
+    /**
+     * Equips best tool for the target block.
+     * @param {import('prismarine-block').Block} block
+     */
+    async _equipBestToolForBlock(block) {
+        if (!block) return;
+
+        const category = this.config.shovelBlocks.has(block.name)
+            ? 'shovel'
+            : 'pickaxe';
+        const tools = this._getTools(category);
+
+        if (tools.length === 0) {
+            this._triggerDepletionHalt(category);
+            throw new Error(`Missing required tool: ${category}`);
+        }
+
+        const bestTool = tools[0];
+        if (this.bot.heldItem?.slot === bestTool.slot) {
+            return;
+        }
+
+        if (typeof this.bot.equip === 'function') {
+            await this.bot.equip(bestTool, 'hand');
+        }
+        await this._sleep(50);
+    }
+
+    /**
+     * Resolves numeric block IDs for active target ores in current version.
+     * @returns {number[]}
+     */
+    _getOreBlockIds() {
+        const ids = [];
+        const targetOres = this.targetOres || this.config.valuableOres;
+        const canMineDebris = this._hasHighTierPickaxe();
+        for (const oreName of targetOres) {
+            if (oreName === 'ancient_debris' && !canMineDebris) {
+                continue;
+            }
+            const blockDef = this.bot.registry?.blocksByName?.[oreName];
+            if (blockDef) {
+                ids.push(blockDef.id);
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * Snaps yaw to nearest cardinal unit vector.
+     * @param {number} yaw
+     * @returns {Vec3}
+     */
+    _getCardinalDirection(yaw) {
+        const dx = -Math.sin(yaw);
+        const dz = -Math.cos(yaw);
+
+        if (Math.abs(dx) > Math.abs(dz)) {
+            return new Vec3(Math.sign(dx) || 1, 0, 0);
+        }
+        return new Vec3(0, 0, Math.sign(dz) || -1);
+    }
+
+    /**
+     * Sleep helper.
+     * @param {number} ms
+     * @returns {Promise<void>}
+     */
+    _sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+}
+
+/**
+ * Mineflayer plugin injector function.
+ * @param {import('mineflayer').Bot} bot
+ * @param {Partial<typeof DEFAULT_CONFIG>} [options]
+ */
+function miningPlugin(bot, options = {}) {
+    const miner = new AutonomousMiner(bot, options);
+    miner.init();
+    bot.mining = miner;
+    bot.autonomousMiner = miner;
+    return miner;
+}
+
+miningPlugin.AutonomousMiner = AutonomousMiner;
+miningPlugin.MinerState = MinerState;
+miningPlugin.DEFAULT_CONFIG = DEFAULT_CONFIG;
+miningPlugin.ORE_FILTER_MAP = ORE_FILTER_MAP;
+
+module.exports = miningPlugin;
