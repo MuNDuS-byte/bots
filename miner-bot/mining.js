@@ -80,6 +80,21 @@ const DEFAULT_CONFIG = Object.freeze({
         'flowing_water',
         'bubble_column',
     ]),
+    bridgeBlocks: new Set([
+        'netherrack',
+        'cobblestone',
+        'cobbled_deepslate',
+        'stone',
+        'deepslate',
+        'dirt',
+        'basalt',
+        'blackstone',
+        'tuff',
+        'granite',
+        'diorite',
+        'andesite',
+        'end_stone',
+    ]),
     hostileMobNames: new Set([
         'zombie',
         'zombie_villager',
@@ -643,25 +658,15 @@ class AutonomousMiner {
             }
 
             const floorBlock = this.bot.blockAt(nextFloorPos);
-            if (
-                !floorBlock ||
-                floorBlock.boundingBox === 'empty' ||
-                this.config.fluidBlocks.has(floorBlock.name)
-            ) {
-                const floorHazard = {
-                    type: floorBlock?.name?.includes('lava')
-                        ? 'LAVA'
-                        : 'FLOOR_HAZARD',
-                    name: floorBlock ? floorBlock.name : 'void',
-                    position: nextFloorPos,
-                };
-                if (
-                    floorHazard.type === 'LAVA' &&
-                    this._tryAvoidLava(floorHazard, dy)
-                ) {
-                    continue;
-                }
-                this._triggerHazardEmergency(floorHazard);
+            const floorStatus = await this._handleFloorCheck(
+                nextFloorPos,
+                floorBlock,
+                dy,
+            );
+            if (floorStatus === 'rerouted') {
+                continue;
+            }
+            if (floorStatus === 'halted') {
                 return;
             }
 
@@ -913,6 +918,16 @@ class AutonomousMiner {
             this.anchorPos = entityPos.floored().clone();
         }
 
+        if (!this._isSafeStandPosition(this.anchorPos)) {
+            const safeAnchor = this._findSafeAnchorNear(this.anchorPos);
+            if (safeAnchor) {
+                this.bot.chat(
+                    `[Miner] Tunnel anchor floor is missing; adjusting anchor to (${safeAnchor.x}, ${safeAnchor.y}, ${safeAnchor.z}).`,
+                );
+                this.anchorPos = safeAnchor;
+            }
+        }
+
         this.bot.chat(
             `[Miner] Returning to tunnel anchor (${this.anchorPos.x}, ${this.anchorPos.y}, ${this.anchorPos.z}).`,
         );
@@ -923,7 +938,29 @@ class AutonomousMiner {
                 this.anchorPos.y,
                 this.anchorPos.z,
             );
-            await this._gotoGoalSafely(anchorGoal);
+            try {
+                await this._gotoGoalSafely(anchorGoal);
+            } catch (err) {
+                if (
+                    !this.active ||
+                    this.state === MinerState.EMERGENCY_STOP
+                ) {
+                    throw err;
+                }
+                const entityPos =
+                    this.bot.entity?.position || new Vec3(0, 64, 0);
+                const fallbackPos = entityPos.floored
+                    ? entityPos.floored()
+                    : entityPos;
+                this.anchorPos = new Vec3(
+                    fallbackPos.x,
+                    fallbackPos.y,
+                    fallbackPos.z,
+                );
+                this.bot.chat(
+                    `[Miner] Could not reach old anchor; continuing from (${this.anchorPos.x}, ${this.anchorPos.y}, ${this.anchorPos.z}).`,
+                );
+            }
         }
         this._assertSafeToContinue();
 
@@ -989,25 +1026,15 @@ class AutonomousMiner {
 
             // Verify solid floor exists beneath the next step
             const floorBlock = this.bot.blockAt(nextFloorPos);
-            if (
-                !floorBlock ||
-                floorBlock.boundingBox === 'empty' ||
-                this.config.fluidBlocks.has(floorBlock.name)
-            ) {
-                const floorHazard = {
-                    type: floorBlock?.name?.includes('lava')
-                        ? 'LAVA'
-                        : 'FLOOR_HAZARD',
-                    name: floorBlock ? floorBlock.name : 'void',
-                    position: nextFloorPos,
-                };
-                if (
-                    floorHazard.type === 'LAVA' &&
-                    this._tryAvoidLava(floorHazard, 0)
-                ) {
-                    continue;
-                }
-                this._triggerHazardEmergency(floorHazard);
+            const floorStatus = await this._handleFloorCheck(
+                nextFloorPos,
+                floorBlock,
+                0,
+            );
+            if (floorStatus === 'rerouted') {
+                continue;
+            }
+            if (floorStatus === 'halted') {
                 return;
             }
 
@@ -1720,13 +1747,234 @@ class AutonomousMiner {
     }
 
     /**
-     * Attempts to reroute around detected lava instead of halting.
+     * Checks whether a standing position has a solid non-fluid floor and no adjacent fluids.
+     * @param {Vec3} pos
+     * @returns {boolean}
+     */
+    _isSafeStandPosition(pos) {
+        if (!pos || typeof this.bot.blockAt !== 'function') return true;
+        const floor = this.bot.blockAt(new Vec3(pos.x, pos.y - 1, pos.z));
+        if (
+            !floor ||
+            floor.boundingBox === 'empty' ||
+            this.config.fluidBlocks.has(floor.name)
+        ) {
+            return false;
+        }
+        const foot = this.bot.blockAt(pos);
+        const head = this.bot.blockAt(new Vec3(pos.x, pos.y + 1, pos.z));
+        if (
+            (foot && this.config.fluidBlocks.has(foot.name)) ||
+            (head && this.config.fluidBlocks.has(head.name))
+        ) {
+            return false;
+        }
+        if (
+            this._hasAdjacentFluid(pos) ||
+            this._hasAdjacentFluid(new Vec3(pos.x, pos.y + 1, pos.z))
+        ) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Finds the nearest safe standing position around `center` when the anchor floor is missing.
+     * @param {Vec3} center
+     * @param {number} [maxRadius=4]
+     * @returns {Vec3 | null}
+     */
+    _findSafeAnchorNear(center, maxRadius = 4) {
+        let best = null;
+        let bestDist = Infinity;
+
+        for (const dy of [0, -1, 1]) {
+            for (let dx = -maxRadius; dx <= maxRadius; dx++) {
+                for (let dz = -maxRadius; dz <= maxRadius; dz++) {
+                    if (dx === 0 && dy === 0 && dz === 0) continue;
+                    const candidate = new Vec3(
+                        center.x + dx,
+                        center.y + dy,
+                        center.z + dz,
+                    );
+                    if (!this._isSafeStandPosition(candidate)) continue;
+                    const dist = dx * dx + dy * dy + dz * dz;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = candidate;
+                    }
+                }
+            }
+            if (best) return best;
+        }
+
+        return null;
+    }
+
+    /**
+     * Finds a cheap solid building block in inventory suitable for bridging floor gaps.
+     */
+    _findBridgeBlock() {
+        const items = this.bot.inventory?.items?.() || [];
+        return (
+            items.find(
+                (item) =>
+                    item &&
+                    item.count > 0 &&
+                    this.config.bridgeBlocks.has(item.name),
+            ) || null
+        );
+    }
+
+    /**
+     * Attempts to place a building block from inventory into an empty floor gap.
+     * @param {Vec3} targetFloorPos
+     * @returns {Promise<boolean>}
+     */
+    async _tryBridgeFloor(targetFloorPos) {
+        if (
+            typeof this.bot.blockAt !== 'function' ||
+            typeof this.bot.placeBlock !== 'function'
+        ) {
+            return false;
+        }
+
+        const existing = this.bot.blockAt(targetFloorPos);
+        if (!existing) return false;
+        if (
+            existing.boundingBox !== 'empty' &&
+            !this.config.fluidBlocks.has(existing.name)
+        ) {
+            return true;
+        }
+
+        const bridgeItem = this._findBridgeBlock();
+        if (!bridgeItem) return false;
+
+        const dir = this.miningVector || new Vec3(0, 0, -1);
+        const bx = -(dir.x || 0);
+        const bz = -(dir.z || 0);
+
+        // Prefer placing against the block directly beneath the gap or under the bot's feet
+        const neighborOffsets = [
+            [0, -1, 0],
+            [bx, 0, bz],
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ];
+
+        let refBlock = null;
+        let faceVector = null;
+        const seen = new Set();
+
+        for (const [dx, dy, dz] of neighborOffsets) {
+            const k = `${dx},${dy},${dz}`;
+            if (seen.has(k) || (dx === 0 && dy === 0 && dz === 0)) continue;
+            seen.add(k);
+
+            const neighbor = this.bot.blockAt(
+                new Vec3(
+                    targetFloorPos.x + dx,
+                    targetFloorPos.y + dy,
+                    targetFloorPos.z + dz,
+                ),
+            );
+            if (
+                neighbor &&
+                neighbor.boundingBox !== 'empty' &&
+                !this.config.fluidBlocks.has(neighbor.name)
+            ) {
+                refBlock = neighbor;
+                faceVector = new Vec3(-dx || 0, -dy || 0, -dz || 0);
+                break;
+            }
+        }
+
+        if (!refBlock || !faceVector) return false;
+
+        try {
+            if (typeof this.bot.equip === 'function') {
+                await this.bot.equip(bridgeItem, 'hand');
+            }
+            this._assertSafeToContinue();
+            await this.bot.placeBlock(refBlock, faceVector);
+            this._assertSafeToContinue();
+        } catch (_) {
+            return false;
+        }
+
+        const after = this.bot.blockAt(targetFloorPos);
+        return Boolean(
+            after &&
+                after.boundingBox !== 'empty' &&
+                !this.config.fluidBlocks.has(after.name),
+        );
+    }
+
+    /**
+     * Validates the floor beneath the next step. Bridges air gaps when possible,
+     * falls back to rerouting around air/lava, and halts only if no safe option exists.
+     * @param {Vec3} nextFloorPos
+     * @param {import('prismarine-block').Block | null} floorBlock
+     * @param {number} [dy=0]
+     * @returns {Promise<'ok' | 'rerouted' | 'halted'>}
+     */
+    async _handleFloorCheck(nextFloorPos, floorBlock, dy = 0) {
+        if (
+            floorBlock &&
+            floorBlock.boundingBox !== 'empty' &&
+            !this.config.fluidBlocks.has(floorBlock.name)
+        ) {
+            return 'ok';
+        }
+
+        const isLava = Boolean(floorBlock?.name?.includes('lava'));
+        const isFluid = Boolean(
+            floorBlock && this.config.fluidBlocks.has(floorBlock.name),
+        );
+        const floorHazard = {
+            type: isLava ? 'LAVA' : 'FLOOR_HAZARD',
+            name: floorBlock ? floorBlock.name : 'void',
+            position: nextFloorPos,
+        };
+
+        if (isLava) {
+            if (this._tryAvoidObstacle(floorHazard, dy)) {
+                return 'rerouted';
+            }
+            this._triggerHazardEmergency(floorHazard);
+            return 'halted';
+        }
+
+        // Empty air gap (not unloaded chunk and not water)
+        if (floorBlock && !isFluid && floorBlock.boundingBox === 'empty') {
+            const bridged = await this._tryBridgeFloor(nextFloorPos);
+            if (bridged) {
+                this.bot.chat(
+                    `[Miner] Bridged floor gap at (${nextFloorPos.x}, ${nextFloorPos.y}, ${nextFloorPos.z}).`,
+                );
+                return 'ok';
+            }
+
+            if (this._tryAvoidObstacle(floorHazard, dy)) {
+                return 'rerouted';
+            }
+        }
+
+        this._triggerHazardEmergency(floorHazard);
+        return 'halted';
+    }
+
+    /**
+     * Attempts to reroute around detected lava or an unbridgeable floor gap instead of halting.
      * Returns true if a safe bypass direction was found and applied.
      * @param {{ type: string, name: string, position: Vec3 }} hazard
      * @param {number} [dy=0]
      * @returns {boolean}
      */
-    _tryAvoidLava(hazard, dy = 0) {
+    _tryAvoidObstacle(hazard, dy = 0) {
         if (!this.active || this.state === MinerState.EMERGENCY_STOP) {
             return false;
         }
@@ -1767,16 +2015,34 @@ class AutonomousMiner {
         }
 
         this.miningVector = safeDir;
-        this.anchorPosition = currentFootPos;
+        this.anchorPos = new Vec3(
+            currentFootPos.x,
+            currentFootPos.y,
+            currentFootPos.z,
+        );
         if (this.bot.pathfinder) {
             this.bot.pathfinder.setGoal(null);
         }
 
         const { x, y, z } = hazard.position;
+        const label =
+            hazard.type === 'LAVA'
+                ? 'Lava'
+                : `Floor gap (${hazard.name})`;
         this.bot.chat(
-            `[Miner] Lava detected at (${x}, ${y}, ${z}). Rerouting to direction (${safeDir.x}, ${safeDir.z}).`,
+            `[Miner] ${label} detected at (${x}, ${y}, ${z}). Rerouting to direction (${safeDir.x}, ${safeDir.z}).`,
         );
         return true;
+    }
+
+    /**
+     * Attempts to reroute around detected lava instead of halting.
+     * @param {{ type: string, name: string, position: Vec3 }} hazard
+     * @param {number} [dy=0]
+     * @returns {boolean}
+     */
+    _tryAvoidLava(hazard, dy = 0) {
+        return this._tryAvoidObstacle(hazard, dy);
     }
 
     /**

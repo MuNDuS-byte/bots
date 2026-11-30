@@ -514,3 +514,125 @@ test('miner triggers emergency stop when surrounded by lava on all sides or stan
         bot.chatMessages.some((m) => m.includes('EMERGENCY STOP! Hazard detected: LAVA')),
     );
 });
+
+test('bridges air gap in corridor floor using building blocks from inventory', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    const netherrack = { name: 'netherrack', slot: 39, count: 16 };
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+        netherrack,
+    ];
+
+    const airSet = new Set(['0,14,-1']);
+    const placed = [];
+    bot.blockAt = (pos) => {
+        if (airSet.has(key(pos))) {
+            return { position: pos, name: 'air', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+    bot.equip = async () => {};
+    bot.placeBlock = async (refBlock, face) => {
+        const target = refBlock.position.offset(face.x, face.y, face.z);
+        placed.push(key(target));
+        airSet.delete(key(target));
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    const floorPos = vec(0, 14, -1);
+    const status = await miner._handleFloorCheck(floorPos, bot.blockAt(floorPos), 0);
+
+    assert.equal(status, 'ok');
+    assert.deepEqual(placed, ['0,14,-1']);
+    assert.equal(miner.active, true);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [0, -1]);
+    assert.ok(
+        bot.chatMessages.some((m) => m.includes('Bridged floor gap at (0, 14, -1)')),
+    );
+});
+
+test('reroutes around floor air gap when no building blocks are available', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 14 && pos.z === -1) {
+            return { position: pos, name: 'air', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    const floorPos = vec(0, 14, -1);
+    const status = await miner._handleFloorCheck(floorPos, bot.blockAt(floorPos), 0);
+
+    assert.equal(status, 'rerouted');
+    assert.equal(miner.active, true);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Floor gap (air) detected at (0, 14, -1). Rerouting'),
+        ),
+    );
+});
+
+test('RETURN_TO_ANCHOR shifts anchor to nearest safe floor when original anchor floor is missing', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(5, 15, 0);
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        // Original anchor (0, 15, 0) has its floor (0, 14, 0) mined out
+        if (pos.x === 0 && pos.y === 14 && pos.z === 0) {
+            return { position: pos, name: 'air', boundingBox: 'empty' };
+        }
+        if (pos.y >= 15) {
+            return { position: pos, name: 'air', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+
+    let reachedGoal = null;
+    bot.pathfinder.goto = async (goal) => {
+        reachedGoal = [goal.x, goal.y, goal.z];
+        bot.entity.position = vec(goal.x, goal.y, goal.z);
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.RETURN_TO_ANCHOR;
+    miner.miningVector = vec(0, 0, -1);
+    miner.anchorPos = vec(0, 15, 0);
+
+    await miner._handleReturnToAnchorState();
+
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+    assert.notDeepEqual(reachedGoal, [0, 15, 0]);
+    assert.equal(reachedGoal[1], 15);
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Tunnel anchor floor is missing; adjusting anchor'),
+        ),
+    );
+});
