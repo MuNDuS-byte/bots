@@ -417,6 +417,7 @@ function createBaseBot(connection, options = {}) {
 
                     return {
                         footPos,
+                        headPos,
                         referenceBlock: footFloor,
                         yaw: Math.atan2(-hx, -hz),
                     };
@@ -464,6 +465,16 @@ function createBaseBot(connection, options = {}) {
 
             await bot.placeBlock(spot.referenceBlock, new Vec3(0, 1, 0));
             if (request !== sleepRequest) return;
+
+            for (let i = 0; i < 10; i++) {
+                const foot = bot.blockAt(spot.footPos);
+                const head = bot.blockAt(spot.headPos);
+                if (foot && bot.isABed(foot) && head && bot.isABed(head)) {
+                    break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                if (request !== sleepRequest) return;
+            }
 
             const placedBed = bot.blockAt(spot.footPos);
             if (!placedBed || !bot.isABed(placedBed)) {

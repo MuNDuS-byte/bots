@@ -268,8 +268,11 @@ test('sleep equips a bed from inventory, places it on a nearby flat spot, and sl
 
     let placedPos = null;
     bot.blockAt = (pos) => {
-        if (placedPos && pos.x === placedPos.x && pos.y === placedPos.y && pos.z === placedPos.z) {
-            return { name: 'red_bed', position: pos, boundingBox: 'block' };
+        if (placedPos && pos.y === placedPos.y && (pos.x === placedPos.x || pos.z === placedPos.z)) {
+            const dist = Math.abs(pos.x - placedPos.x) + Math.abs(pos.z - placedPos.z);
+            if (dist <= 1) {
+                return { name: 'red_bed', position: pos, boundingBox: 'block' };
+            }
         }
         if (pos.y === 63) {
             return { name: 'grass_block', position: pos, boundingBox: 'block' };
@@ -322,8 +325,11 @@ test('sleep explains why the bot cannot sleep', async (t) => {
         bot.inventory.slots = [null, { name: 'red_bed', count: 1 }];
         let placedPos = null;
         bot.blockAt = (pos) => {
-            if (placedPos && pos.x === placedPos.x && pos.y === placedPos.y && pos.z === placedPos.z) {
-                return { name: 'red_bed', position: pos, boundingBox: 'block' };
+            if (placedPos && pos.y === placedPos.y && (pos.x === placedPos.x || pos.z === placedPos.z)) {
+                const dist = Math.abs(pos.x - placedPos.x) + Math.abs(pos.z - placedPos.z);
+                if (dist <= 1) {
+                    return { name: 'red_bed', position: pos, boundingBox: 'block' };
+                }
             }
             if (pos.y === 63) {
                 return { name: 'grass_block', position: pos, boundingBox: 'block' };
