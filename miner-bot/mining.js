@@ -1352,7 +1352,17 @@ class AutonomousMiner {
             let bestTool = null;
 
             for (const tool of availableTools) {
-                const enchants = tool?.enchants || [];
+                const rawEnchants = tool?.enchants;
+                const enchants = Array.isArray(rawEnchants)
+                    ? rawEnchants
+                    : Array.isArray(rawEnchants?.enchantments)
+                      ? rawEnchants.enchantments.map((e) => ({
+                            name:
+                                this.bot.registry?.enchantments?.[e.id]?.name ||
+                                null,
+                            lvl: e.level ?? e.lvl ?? 1,
+                        }))
+                      : [];
                 if (typeof block.digTime === 'function') {
                     const digTime = block.digTime(
                         tool ? tool.type : null,

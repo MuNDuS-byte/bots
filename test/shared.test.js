@@ -694,3 +694,93 @@ test('bot responds to commands prefixed with its own username and ignores other 
     say(bot, 'helper help');
     assert.match(bot.chatMessages[0], /^Commands: /);
 });
+
+test('digTime normalizes MC 1.21+ enchantment component objects into iterable arrays', () => {
+    const bot = createFakeBot('miner');
+    const queuedPlugins = [];
+    bot.loadPlugin = (plugin) => queuedPlugins.push(plugin);
+    bot.game = { gameMode: 'survival' };
+    bot.entity.onGround = true;
+    bot.entity.effects = {};
+    bot.registry.enchantments = {
+        0: { id: 0, name: 'aqua_affinity' },
+        10: { id: 10, name: 'efficiency' },
+    };
+    bot.heldItem = {
+        type: 777,
+        enchants: { enchantments: [{ id: 10, level: 5 }] },
+    };
+    bot.getEquipmentDestSlot = () => 5;
+    bot.inventory.slots[5] = {
+        type: 888,
+        enchants: { enchantments: [{ id: 0, level: 1 }] },
+    };
+
+    installPathfinderMock();
+    mockModule('mineflayer', { createBot: () => bot });
+    delete require.cache[SHARED_PATH];
+    const { createBaseBot } = require(SHARED_PATH);
+    createBaseBot({ username: 'miner' });
+
+    // Simulate Mineflayer's async inject_allowed defining bot.digTime first,
+    // then injecting user-loaded plugins.
+    bot.digTime = () => 0;
+    for (const plugin of queuedPlugins) plugin(bot);
+
+    let receivedEnchants = null;
+    const fakeBlock = {
+        digTime: (type, creative, inWater, notOnGround, enchantments) => {
+            receivedEnchants = enchantments;
+            return 150;
+        },
+    };
+
+    const ms = bot.digTime(fakeBlock);
+    assert.equal(ms, 150);
+    assert.deepEqual(receivedEnchants, [
+        { id: 10, name: 'efficiency', lvl: 5 },
+        { id: 0, name: 'aqua_affinity', lvl: 1 },
+    ]);
+});
+
+test('prismarine-item 1.21.11 enchanted pickaxe works with prismarine-block ancient_debris digTime', () => {
+    delete require.cache[SHARED_PATH];
+    require(SHARED_PATH);
+
+    const registry = require('prismarine-registry')('1.21.11');
+    const Item = require('prismarine-item')(registry);
+    const Block = require('prismarine-block')(registry);
+
+    const pickaxeDef = registry.itemsByName.netherite_pickaxe;
+    const effDef = registry.enchantmentsByName.efficiency;
+    const debrisDef = registry.blocksByName.ancient_debris;
+
+    const pickaxe = new Item(pickaxeDef.id, 1);
+    pickaxe.componentMap.set('enchantments', {
+        data: { enchantments: [{ id: effDef.id, level: 5 }] },
+    });
+
+    assert.ok(Array.isArray(pickaxe.enchants));
+    assert.deepEqual(pickaxe.enchants, [
+        { id: effDef.id, name: 'efficiency', lvl: 5 },
+    ]);
+
+    const stone = Block.fromStateId(registry.blocksByName.stone.defaultState, 0);
+    const baseMs = stone.digTime(pickaxe.type, false, false, false, [], {});
+    const enchMs = stone.digTime(
+        pickaxe.type,
+        false,
+        false,
+        false,
+        pickaxe.enchants,
+        {},
+    );
+    assert.ok(enchMs > 0 && enchMs < baseMs);
+
+    const debris = Block.fromStateId(debrisDef.defaultState, 0);
+    assert.ok(
+        Number.isFinite(
+            debris.digTime(pickaxe.type, false, false, false, pickaxe.enchants, {}),
+        ),
+    );
+});

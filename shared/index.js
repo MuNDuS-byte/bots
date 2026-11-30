@@ -1,5 +1,73 @@
 'use strict';
 
+function normalizeEnchants(rawEnchants, registry) {
+    let list = [];
+    if (Array.isArray(rawEnchants)) {
+        list = rawEnchants;
+    } else if (rawEnchants && Array.isArray(rawEnchants.enchantments)) {
+        list = rawEnchants.enchantments;
+    } else {
+        return [];
+    }
+
+    return list
+        .map((ench) => {
+            if (!ench || typeof ench !== 'object') return null;
+            if (typeof ench.name === 'string') {
+                return {
+                    id: ench.id,
+                    name: ench.name,
+                    lvl: ench.lvl ?? ench.level ?? 1,
+                };
+            }
+            const byId = registry?.enchantments?.[ench.id];
+            return {
+                id: ench.id,
+                name: byId?.name || null,
+                lvl: ench.level ?? ench.lvl ?? 1,
+            };
+        })
+        .filter(Boolean);
+}
+
+function installPrismarineItemEnchantsPatch() {
+    try {
+        const itemModulePath = require.resolve('prismarine-item');
+        const originalLoader = require(itemModulePath);
+        if (originalLoader.__enchantsPatched) return;
+
+        const patchedLoader = function patchedPrismarineItem(registryOrVersion) {
+            const registry =
+                typeof registryOrVersion === 'string'
+                    ? require('prismarine-registry')(registryOrVersion)
+                    : registryOrVersion;
+            const Item = originalLoader(registryOrVersion);
+            const desc = Object.getOwnPropertyDescriptor(
+                Item.prototype,
+                'enchants',
+            );
+            if (desc && typeof desc.get === 'function' && !desc.get.__patched) {
+                const origGet = desc.get;
+                const patchedGet = function getNormalizedEnchants() {
+                    return normalizeEnchants(origGet.call(this), registry);
+                };
+                patchedGet.__patched = true;
+                Object.defineProperty(Item.prototype, 'enchants', {
+                    ...desc,
+                    get: patchedGet,
+                });
+            }
+            return Item;
+        };
+        patchedLoader.__enchantsPatched = true;
+        require.cache[itemModulePath].exports = patchedLoader;
+    } catch {
+        // Ignore if prismarine-item cannot be resolved in isolated test environments.
+    }
+}
+
+installPrismarineItemEnchantsPatch();
+
 const mineflayer = require('mineflayer');
 const { pathfinder, goals } = require('mineflayer-pathfinder');
 const Vec3 = require('vec3').Vec3 || require('vec3');
@@ -109,6 +177,46 @@ function createBaseBot(connection, options = {}) {
 
     const fullConnection = { ...DEFAULT_CONNECTION, ...connection };
     const bot = mineflayer.createBot(fullConnection);
+    bot.loadPlugin((b) => {
+        if (typeof b.digTime !== 'function') return;
+        b.digTime = (block) => {
+            let type = null;
+            let enchantments = [];
+
+            const currentlyHeldItem = b.heldItem;
+            if (currentlyHeldItem) {
+                type = currentlyHeldItem.type;
+                enchantments = normalizeEnchants(
+                    currentlyHeldItem.enchants,
+                    b.registry,
+                );
+            }
+
+            if (typeof b.getEquipmentDestSlot === 'function') {
+                const headSlot = b.getEquipmentDestSlot('head');
+                const headItem = b.inventory?.slots?.[headSlot];
+                if (headItem) {
+                    enchantments = enchantments.concat(
+                        normalizeEnchants(headItem.enchants, b.registry),
+                    );
+                }
+            }
+
+            const creative = b.game?.gameMode === 'creative';
+            const eyeBlock =
+                typeof b._getBlockAtEyeLevel === 'function'
+                    ? b._getBlockAtEyeLevel()
+                    : null;
+            return block.digTime(
+                type,
+                creative,
+                ['water', 'flowing_water'].includes(eyeBlock?.name),
+                !b.entity?.onGround,
+                enchantments,
+                b.entity?.effects || {},
+            );
+        };
+    });
     bot.loadPlugin(pathfinder);
     for (const plugin of plugins) {
         bot.loadPlugin(plugin);
@@ -839,5 +947,6 @@ module.exports = {
     DEFAULT_CONNECTION,
     SHARED_COMMANDS,
     isSharedCommand,
+    normalizeEnchants,
     createBaseBot,
 };
