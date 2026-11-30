@@ -43,8 +43,8 @@ function loadLumberjackBot() {
 test('lumberjack bot connects with chop username and loads chop plugin', () => {
     const bot = loadLumberjackBot();
     assert.deepEqual(bot.options, {
-        host: 'MooNDuS.aternos.me',
-        port: 17125,
+        host: 'localhost',
+        port: 25556,
         username: 'chop',
         auth: 'offline',
         version: '1.21.11',

@@ -43,8 +43,8 @@ function loadMinerBot() {
 test('miner bot connects with miner username and loads mining plugin', () => {
     const bot = loadMinerBot();
     assert.deepEqual(bot.options, {
-        host: 'MooNDuS.aternos.me',
-        port: 17125,
+        host: 'localhost',
+        port: 25556,
         username: 'miner',
         auth: 'offline',
         version: '1.21.11',

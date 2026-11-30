@@ -35,11 +35,11 @@ function loadSharedBot() {
     return bot;
 }
 
-test('defaults connection to Aternos server', () => {
+test('defaults connection to localhost:25556', () => {
     const bot = loadSharedBot();
     assert.deepEqual(bot.options, {
-        host: 'MooNDuS.aternos.me',
-        port: 17125,
+        host: 'localhost',
+        port: 25556,
         username: 'helper',
         auth: 'offline',
         version: '1.21.11',
@@ -240,12 +240,14 @@ test('sleep reports when already sleeping', async () => {
     assert.deepEqual(bot.chatMessages, ['I am already sleeping.']);
 });
 
-test('sleep looks for a bed at night and during thunderstorms', async () => {
+test('sleep reports when the bot has no bed in inventory at night or during thunderstorms', async () => {
     const night = loadSharedBot();
     night.time.timeOfDay = 18000;
     say(night, 'sleep');
     await flush();
-    assert.deepEqual(night.chatMessages, ['I cannot find a bed within 30 blocks.']);
+    assert.deepEqual(night.chatMessages, [
+        'I do not have a bed in my inventory.',
+    ]);
 
     const storm = loadSharedBot();
     storm.time.timeOfDay = 6000;
@@ -253,29 +255,57 @@ test('sleep looks for a bed at night and during thunderstorms', async () => {
     storm.thunderState = 1;
     say(storm, 'sleep');
     await flush();
-    assert.deepEqual(storm.chatMessages, ['I cannot find a bed within 30 blocks.']);
+    assert.deepEqual(storm.chatMessages, [
+        'I do not have a bed in my inventory.',
+    ]);
 });
 
-test('sleep walks to a nearby bed and sleeps in it', async () => {
+test('sleep equips a bed from inventory, places it on a nearby flat spot, and sleeps in it', async () => {
     const bot = loadSharedBot();
     bot.time.timeOfDay = 18000;
-    const bed = { name: 'red_bed', position: vec(3, 64, 4) };
-    let searchOptions;
-    bot.findBlock = (options) => {
-        searchOptions = options;
-        return bed;
+    const bedItem = { name: 'red_bed', count: 1 };
+    bot.inventory.slots = [null, bedItem];
+
+    let placedPos = null;
+    bot.blockAt = (pos) => {
+        if (placedPos && pos.x === placedPos.x && pos.y === placedPos.y && pos.z === placedPos.z) {
+            return { name: 'red_bed', position: pos, boundingBox: 'block' };
+        }
+        if (pos.y === 63) {
+            return { name: 'grass_block', position: pos, boundingBox: 'block' };
+        }
+        return { name: 'air', position: pos, boundingBox: 'empty' };
     };
+    bot.placeBlock = mock.fn(async (refBlock, face) => {
+        placedPos = refBlock.position.offset(face.x, face.y, face.z);
+    });
 
     say(bot, 'sleep');
     await flush();
 
-    assert.equal(searchOptions.maxDistance, 30);
-    assert.equal(searchOptions.matching(bed), true);
-    assert.equal(searchOptions.matching({ name: 'stone' }), false);
-    const goal = bot.pathfinder.goto.mock.calls[0].arguments[0];
-    assert.deepEqual([goal.x, goal.y, goal.z, goal.range], [3, 64, 4, 2]);
-    assert.deepEqual(bot.sleep.mock.calls[0].arguments, [bed]);
+    assert.equal(bot.equip.mock.callCount(), 1);
+    assert.deepEqual(bot.equip.mock.calls[0].arguments, [bedItem, 'hand']);
+    assert.equal(bot.look.mock.callCount(), 1);
+    assert.equal(bot.placeBlock.mock.callCount(), 1);
+    assert.equal(bot.sleep.mock.callCount(), 1);
+    assert.equal(bot.sleep.mock.calls[0].arguments[0].name, 'red_bed');
+    assert.equal(bot.pathfinder.goto.mock.callCount(), 0);
     assert.deepEqual(bot.chatMessages, []);
+});
+
+test('sleep reports when no flat spot is available nearby', async () => {
+    const bot = loadSharedBot();
+    bot.time.timeOfDay = 18000;
+    bot.inventory.slots = [null, { name: 'white_bed', count: 1 }];
+    bot.blockAt = (pos) => ({ name: 'stone', position: pos, boundingBox: 'block' });
+
+    say(bot, 'sleep');
+    await flush();
+
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a flat spot to place a bed nearby.',
+    ]);
+    assert.equal(bot.placeBlock.mock.callCount(), 0);
 });
 
 test('sleep explains why the bot cannot sleep', async (t) => {
@@ -289,7 +319,20 @@ test('sleep explains why the bot cannot sleep', async (t) => {
     for (const [error, message] of Object.entries(cases)) {
         const bot = loadSharedBot();
         bot.time.timeOfDay = 18000;
-        bot.findBlock = () => ({ name: 'red_bed', position: vec(1, 64, 1) });
+        bot.inventory.slots = [null, { name: 'red_bed', count: 1 }];
+        let placedPos = null;
+        bot.blockAt = (pos) => {
+            if (placedPos && pos.x === placedPos.x && pos.y === placedPos.y && pos.z === placedPos.z) {
+                return { name: 'red_bed', position: pos, boundingBox: 'block' };
+            }
+            if (pos.y === 63) {
+                return { name: 'grass_block', position: pos, boundingBox: 'block' };
+            }
+            return { name: 'air', position: pos, boundingBox: 'empty' };
+        };
+        bot.placeBlock = mock.fn(async (refBlock, face) => {
+            placedPos = refBlock.position.offset(face.x, face.y, face.z);
+        });
         bot.sleep = async () => {
             throw new Error(error);
         };
@@ -567,4 +610,22 @@ test('cart refuses while sleeping and reports when no minecart is found', async 
     assert.deepEqual(bot.chatMessages, [
         'I cannot find a minecart within 32 blocks.',
     ]);
+});
+
+test('bot responds to commands prefixed with its own username and ignores other bot prefixes', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+
+    say(bot, 'miner come');
+    say(bot, 'chop help');
+    assert.deepEqual(bot.chatMessages, []);
+    assert.deepEqual(bot.pathfinder.goals, []);
+
+    say(bot, '   HELPER   come  ');
+    assert.deepEqual(bot.chatMessages, ['Coming to Steve.']);
+    assert.equal(bot.pathfinder.goals.length, 2);
+
+    bot.chatMessages.length = 0;
+    say(bot, 'helper help');
+    assert.match(bot.chatMessages[0], /^Commands: /);
 });

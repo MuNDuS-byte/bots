@@ -151,6 +151,9 @@ function createFakeBot(username = 'chop') {
         sleep: mock.fn(async () => {
             bot.isSleeping = true;
         }),
+        equip: mock.fn(async () => {}),
+        look: mock.fn(async () => {}),
+        placeBlock: mock.fn(async () => {}),
         findBlock: () => null,
         isABed: (block) => block.name.endsWith('_bed'),
         blockAt: () => null,

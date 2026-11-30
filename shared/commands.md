@@ -2,6 +2,8 @@
 
 Available in every bot via the `shared` module.
 
+Any command can be sent directly (e.g. `come`, `sleep`) to target all bots that support it, or prefixed with a bot's username (e.g. `miner come`, `chop give`, `terrain help`) to target only that specific bot.
+
 ## come
 
 The bot walks to your current position and stops there.
@@ -16,7 +18,7 @@ The bot stops following.
 
 ## sleep
 
-The bot finds a bed within 30 blocks and sleeps in it.
+The bot takes a bed (`*_bed`) from its inventory, places it on a nearby flat surface, and sleeps in it at night or during a thunderstorm. If it has no bed in its inventory, it reports this in chat instead of searching for existing beds.
 
 ## give
 

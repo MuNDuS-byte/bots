@@ -46,11 +46,11 @@ function loadTerrainBot() {
     return bot;
 }
 
-test('terrain bot connects to Aternos with terrain username and loads plugins', () => {
+test('terrain bot connects to localhost:25556 with terrain username and loads plugins', () => {
     const bot = loadTerrainBot();
     assert.deepEqual(bot.options, {
-        host: 'MooNDuS.aternos.me',
-        port: 17125,
+        host: 'localhost',
+        port: 25556,
         username: 'terrain',
         auth: 'offline',
         version: '1.21.11',

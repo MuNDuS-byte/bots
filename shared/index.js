@@ -2,11 +2,12 @@
 
 const mineflayer = require('mineflayer');
 const { pathfinder, goals } = require('mineflayer-pathfinder');
+const Vec3 = require('vec3').Vec3 || require('vec3');
 const { GoalNear, GoalFollow, GoalBlock } = goals;
 
 const DEFAULT_CONNECTION = {
-    host: 'MooNDuS.aternos.me',
-    port: 17125,
+    host: 'localhost',
+    port: 25556,
     auth: 'offline',
     version: '1.21.11',
 };
@@ -59,6 +60,44 @@ function isAvailableMinecart(entity) {
     }
     return true;
 }
+
+function isAirLike(block) {
+    if (!block) return false;
+    return (
+        block.boundingBox === 'empty' ||
+        block.name === 'air' ||
+        block.name === 'cave_air' ||
+        block.name === 'void_air'
+    );
+}
+
+function isSolidBlock(block) {
+    if (!block) return false;
+    if (block.boundingBox === 'block') return true;
+    return block.boundingBox === undefined && !isAirLike(block);
+}
+
+const BED_HORIZONTAL_OFFSETS = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [1, 1],
+    [1, -1],
+    [-1, 1],
+    [-1, -1],
+    [2, 0],
+    [-2, 0],
+    [0, 2],
+    [0, -2],
+];
+
+const CARDINAL_DIRECTIONS = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+];
 
 function createBaseBot(connection, options = {}) {
     const {
@@ -337,6 +376,56 @@ function createBaseBot(connection, options = {}) {
         }
     }
 
+    function findBedInInventory() {
+        const items =
+            typeof bot.inventory?.items === 'function'
+                ? bot.inventory.items()
+                : (bot.inventory?.slots || []).slice(1).filter(Boolean);
+        return items.find(
+            (item) =>
+                item &&
+                typeof item.name === 'string' &&
+                item.name.endsWith('_bed'),
+        );
+    }
+
+    function findBedPlacementSpot() {
+        const botPos = bot.entity.position.floored();
+        const isBotCell = (pos) =>
+            pos.x === botPos.x &&
+            pos.z === botPos.z &&
+            (pos.y === botPos.y || pos.y === botPos.y + 1);
+
+        for (const dy of [0, 1, -1]) {
+            for (const [dx, dz] of BED_HORIZONTAL_OFFSETS) {
+                const footPos = botPos.offset(dx, dy, dz);
+                if (isBotCell(footPos)) continue;
+
+                const footBlock = bot.blockAt(footPos);
+                const footFloor = bot.blockAt(footPos.offset(0, -1, 0));
+                if (!isAirLike(footBlock) || !isSolidBlock(footFloor)) continue;
+
+                for (const [hx, hz] of CARDINAL_DIRECTIONS) {
+                    const headPos = footPos.offset(hx, 0, hz);
+                    if (isBotCell(headPos)) continue;
+
+                    const headBlock = bot.blockAt(headPos);
+                    const headFloor = bot.blockAt(headPos.offset(0, -1, 0));
+                    if (!isAirLike(headBlock) || !isSolidBlock(headFloor)) {
+                        continue;
+                    }
+
+                    return {
+                        footPos,
+                        referenceBlock: footFloor,
+                        yaw: Math.atan2(-hx, -hz),
+                    };
+                }
+            }
+        }
+        return null;
+    }
+
     async function sleep(request) {
         if (bot.isSleeping) {
             bot.chat('I am already sleeping.');
@@ -352,21 +441,37 @@ function createBaseBot(connection, options = {}) {
             return;
         }
 
-        const bed = bot.findBlock({
-            matching: (block) => block && bot.isABed(block),
-            maxDistance: 30,
-        });
+        const bedItem = findBedInInventory();
+        if (!bedItem) {
+            bot.chat('I do not have a bed in my inventory.');
+            return;
+        }
 
-        if (!bed) {
-            bot.chat('I cannot find a bed within 30 blocks.');
+        const spot = findBedPlacementSpot();
+        if (!spot) {
+            bot.chat('I cannot find a flat spot to place a bed nearby.');
             return;
         }
 
         try {
-            const { x, y, z } = bed.position;
-            await bot.pathfinder.goto(new GoalNear(x, y, z, 2));
+            await bot.equip(bedItem, 'hand');
             if (request !== sleepRequest) return;
-            await bot.sleep(bot.blockAt(bed.position) || bed);
+
+            if (typeof bot.look === 'function') {
+                await bot.look(spot.yaw, 0, true);
+                if (request !== sleepRequest) return;
+            }
+
+            await bot.placeBlock(spot.referenceBlock, new Vec3(0, 1, 0));
+            if (request !== sleepRequest) return;
+
+            const placedBed = bot.blockAt(spot.footPos);
+            if (!placedBed || !bot.isABed(placedBed)) {
+                bot.chat('I could not place the bed here.');
+                return;
+            }
+
+            await bot.sleep(placedBed);
             if (request !== sleepRequest && bot.isSleeping) await bot.wake();
         } catch (error) {
             if (request !== sleepRequest) return;
@@ -579,7 +684,11 @@ function createBaseBot(connection, options = {}) {
     bot.on('chat', (username, message) => {
         if (username === bot.username) return;
 
-        const command = message.trim().toLowerCase().replace(/\s+/g, ' ');
+        const normalized = message.trim().toLowerCase().replace(/\s+/g, ' ');
+        const botPrefix = `${String(bot.username || '').toLowerCase()} `;
+        const command = normalized.startsWith(botPrefix)
+            ? normalized.slice(botPrefix.length)
+            : normalized;
 
         if (command === 'help') {
             showHelp();
