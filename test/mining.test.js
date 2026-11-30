@@ -408,3 +408,109 @@ test('debris mining staircases to Y=15 before scanning and corridor mining', asy
     );
     assert.ok(dugPositions.length >= 9);
 });
+
+test('lava ahead reroutes miner to a safe side direction instead of emergency stopping', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 15 && pos.z === -2) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1); // Facing north
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+    // Right turn from north (0, 0, -1) is east (1, 0, 0)
+    assert.deepEqual(
+        [miner.miningVector.x, miner.miningVector.z],
+        [1, 0],
+    );
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Lava detected at (0, 15, -2). Rerouting'),
+        ),
+    );
+});
+
+test('lava ahead and to the right reroutes miner to the left', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (
+            (pos.x === 0 && pos.y === 15 && pos.z === -2) ||
+            (pos.x === 2 && pos.y === 15 && pos.z === 0)
+        ) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1); // Facing north
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    // Left turn from north (0, 0, -1) is west (-1, 0, 0)
+    assert.deepEqual(
+        [miner.miningVector.x, miner.miningVector.z],
+        [-1, 0],
+    );
+});
+
+test('miner triggers emergency stop when surrounded by lava on all sides or standing in lava', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    // Lava in all 4 cardinal directions
+    bot.blockAt = (pos) => {
+        if (
+            pos.y === 15 &&
+            ((Math.abs(pos.x) === 2 && pos.z === 0) ||
+                (Math.abs(pos.z) === 2 && pos.x === 0))
+        ) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, false);
+    assert.equal(miner.state, MinerState.EMERGENCY_STOP);
+    assert.ok(
+        bot.chatMessages.some((m) => m.includes('EMERGENCY STOP! Hazard detected: LAVA')),
+    );
+});

@@ -322,6 +322,9 @@ class AutonomousMiner {
         // 2. Continuous Hazard Detection (Lava, Water, Hostile Mobs)
         const hazard = this._detectHazards();
         if (hazard) {
+            if (hazard.type === 'LAVA' && this._tryAvoidLava(hazard)) {
+                return;
+            }
             this._triggerHazardEmergency(hazard);
         }
     }
@@ -616,6 +619,7 @@ class AutonomousMiner {
                       );
 
             const stepBlocks = [clearancePos, nextHeadPos, nextFootPos];
+            let stepBlockedByLava = false;
             for (const pos of stepBlocks) {
                 if (this._hasAdjacentFluid(pos)) {
                     const fluidHazard = this._findAdjacentFluidDetails(pos) || {
@@ -623,9 +627,19 @@ class AutonomousMiner {
                         name: 'water/lava',
                         position: pos,
                     };
+                    if (
+                        fluidHazard.type === 'LAVA' &&
+                        this._tryAvoidLava(fluidHazard, dy)
+                    ) {
+                        stepBlockedByLava = true;
+                        break;
+                    }
                     this._triggerHazardEmergency(fluidHazard);
                     return;
                 }
+            }
+            if (stepBlockedByLava) {
+                continue;
             }
 
             const floorBlock = this.bot.blockAt(nextFloorPos);
@@ -634,15 +648,27 @@ class AutonomousMiner {
                 floorBlock.boundingBox === 'empty' ||
                 this.config.fluidBlocks.has(floorBlock.name)
             ) {
-                this._triggerHazardEmergency({
-                    type: 'FLOOR_HAZARD',
+                const floorHazard = {
+                    type: floorBlock?.name?.includes('lava')
+                        ? 'LAVA'
+                        : 'FLOOR_HAZARD',
                     name: floorBlock ? floorBlock.name : 'void',
                     position: nextFloorPos,
-                });
+                };
+                if (
+                    floorHazard.type === 'LAVA' &&
+                    this._tryAvoidLava(floorHazard, dy)
+                ) {
+                    continue;
+                }
+                this._triggerHazardEmergency(floorHazard);
                 return;
             }
 
-            await this._excavateStairStep(stepBlocks);
+            const excavated = await this._excavateStairStep(stepBlocks, dy);
+            if (!excavated) {
+                continue;
+            }
             this._assertSafeToContinue();
 
             if (goals && goals.GoalBlock) {
@@ -951,6 +977,12 @@ class AutonomousMiner {
                         name: 'water/lava',
                         position: nextFootPos,
                     };
+                if (
+                    fluidHazard.type === 'LAVA' &&
+                    this._tryAvoidLava(fluidHazard, 0)
+                ) {
+                    continue;
+                }
                 this._triggerHazardEmergency(fluidHazard);
                 return;
             }
@@ -962,16 +994,31 @@ class AutonomousMiner {
                 floorBlock.boundingBox === 'empty' ||
                 this.config.fluidBlocks.has(floorBlock.name)
             ) {
-                this._triggerHazardEmergency({
-                    type: 'FLOOR_HAZARD',
+                const floorHazard = {
+                    type: floorBlock?.name?.includes('lava')
+                        ? 'LAVA'
+                        : 'FLOOR_HAZARD',
                     name: floorBlock ? floorBlock.name : 'void',
                     position: nextFloorPos,
-                });
+                };
+                if (
+                    floorHazard.type === 'LAVA' &&
+                    this._tryAvoidLava(floorHazard, 0)
+                ) {
+                    continue;
+                }
+                this._triggerHazardEmergency(floorHazard);
                 return;
             }
 
             // Excavate upper (head) and lower (foot) blocks
-            await this._excavateCorridorSlice(nextFootPos, nextHeadPos);
+            const excavated = await this._excavateCorridorSlice(
+                nextFootPos,
+                nextHeadPos,
+            );
+            if (!excavated) {
+                continue;
+            }
             this._assertSafeToContinue();
 
             // Advance 1 block forward into the cleared 1x2 slice
@@ -1062,7 +1109,7 @@ class AutonomousMiner {
      * Excavates a list of positions (top-down) for a staircase step, looping until clear of falling blocks.
      * @param {Vec3[]} positions
      */
-    async _excavateStairStep(positions) {
+    async _excavateStairStep(positions, dy = 0) {
         let attempts = 0;
         const maxAttempts = 12;
 
@@ -1097,8 +1144,14 @@ class AutonomousMiner {
                         name: 'water/lava',
                         position: pos,
                     };
+                    if (
+                        hazard.type === 'LAVA' &&
+                        this._tryAvoidLava(hazard, dy)
+                    ) {
+                        return false;
+                    }
                     this._triggerHazardEmergency(hazard);
-                    return;
+                    return false;
                 }
 
                 await this._equipBestToolForBlock(block);
@@ -1116,12 +1169,15 @@ class AutonomousMiner {
             attempts += 1;
             await this._sleep(100);
         }
+
+        return true;
     }
 
     /**
      * Excavates the 1x2 column at (footPos, headPos), looping until clear of falling blocks.
      * @param {Vec3} footPos
      * @param {Vec3} headPos
+     * @returns {Promise<boolean>} false if rerouted around lava or aborted
      */
     async _excavateCorridorSlice(footPos, headPos) {
         let attempts = 0;
@@ -1163,8 +1219,14 @@ class AutonomousMiner {
             if (headNeedsDig) {
                 if (this._hasAdjacentFluid(headPos)) {
                     const hazard = this._findAdjacentFluidDetails(headPos);
+                    if (
+                        hazard?.type === 'LAVA' &&
+                        this._tryAvoidLava(hazard, 0)
+                    ) {
+                        return false;
+                    }
                     this._triggerHazardEmergency(hazard);
-                    return;
+                    return false;
                 }
                 await this._equipBestToolForBlock(headBlock);
                 if (typeof this.bot.dig === 'function') {
@@ -1178,8 +1240,14 @@ class AutonomousMiner {
                 if (refreshedFoot && refreshedFoot.boundingBox !== 'empty') {
                     if (this._hasAdjacentFluid(footPos)) {
                         const hazard = this._findAdjacentFluidDetails(footPos);
+                        if (
+                            hazard?.type === 'LAVA' &&
+                            this._tryAvoidLava(hazard, 0)
+                        ) {
+                            return false;
+                        }
                         this._triggerHazardEmergency(hazard);
-                        return;
+                        return false;
                     }
                     await this._equipBestToolForBlock(refreshedFoot);
                     if (typeof this.bot.dig === 'function') {
@@ -1192,6 +1260,8 @@ class AutonomousMiner {
             attempts += 1;
             await this._sleep(100);
         }
+
+        return true;
     }
 
     /**
@@ -1445,13 +1515,14 @@ class AutonomousMiner {
 
     /**
      * Inspects forward volume for lava, water, or hostile mobs.
+     * @param {Vec3} [vector]
      * @returns {{ type: string, name: string, position: Vec3 } | null}
      */
-    _detectHazards() {
+    _detectHazards(vector = this.miningVector) {
         if (!this.bot.entity || !this.bot.entity.position) return null;
 
         const botPos = this.bot.entity.position.floored ? this.bot.entity.position.floored() : this.bot.entity.position;
-        const forward = this.miningVector || new Vec3(0, 0, -1);
+        const forward = vector || new Vec3(0, 0, -1);
         const forwardX = forward.x || 0;
         const forwardZ = forward.z || 0;
         const lateralX = -forwardZ;
@@ -1583,6 +1654,132 @@ class AutonomousMiner {
     }
 
     /**
+     * Finds a safe cardinal detour direction (right, left, or reverse) free of
+     * lava, water, hostile mobs, and unsafe floors.
+     * @param {Vec3} currentFootPos
+     * @param {number} [dy=0]
+     * @returns {Vec3 | null}
+     */
+    _findSafeBypassDirection(currentFootPos, dy = 0) {
+        const cur = this.miningVector || new Vec3(0, 0, -1);
+        const fx = cur.x || 0;
+        const fz = cur.z || 0;
+
+        const candidates = [
+            new Vec3(-fz || 0, 0, fx || 0), // right turn
+            new Vec3(fz || 0, 0, -fx || 0), // left turn
+            new Vec3(-fx || 0, 0, -fz || 0), // reverse
+        ];
+
+        for (const dir of candidates) {
+            if (this._detectHazards(dir)) continue;
+
+            const nextFoot = new Vec3(
+                currentFootPos.x + dir.x,
+                currentFootPos.y + dy,
+                currentFootPos.z + dir.z,
+            );
+            const nextHead = new Vec3(nextFoot.x, nextFoot.y + 1, nextFoot.z);
+            const nextFloor = new Vec3(nextFoot.x, nextFoot.y - 1, nextFoot.z);
+
+            if (
+                this._hasAdjacentFluid(nextFoot) ||
+                this._hasAdjacentFluid(nextHead)
+            ) {
+                continue;
+            }
+
+            if (dy !== 0) {
+                const clearancePos =
+                    dy === -1
+                        ? new Vec3(nextFoot.x, nextFoot.y + 2, nextFoot.z)
+                        : new Vec3(
+                              currentFootPos.x,
+                              currentFootPos.y + 2,
+                              currentFootPos.z,
+                          );
+                if (this._hasAdjacentFluid(clearancePos)) continue;
+            }
+
+            const floorBlock =
+                typeof this.bot.blockAt === 'function'
+                    ? this.bot.blockAt(nextFloor)
+                    : null;
+            if (
+                !floorBlock ||
+                floorBlock.boundingBox === 'empty' ||
+                this.config.fluidBlocks.has(floorBlock.name)
+            ) {
+                continue;
+            }
+
+            return dir;
+        }
+
+        return null;
+    }
+
+    /**
+     * Attempts to reroute around detected lava instead of halting.
+     * Returns true if a safe bypass direction was found and applied.
+     * @param {{ type: string, name: string, position: Vec3 }} hazard
+     * @param {number} [dy=0]
+     * @returns {boolean}
+     */
+    _tryAvoidLava(hazard, dy = 0) {
+        if (!this.active || this.state === MinerState.EMERGENCY_STOP) {
+            return false;
+        }
+
+        if (this.bot.entity?.isInLava) {
+            return false;
+        }
+
+        const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+        const currentFootPos = entityPos.floored
+            ? entityPos.floored()
+            : entityPos;
+
+        const footBlock =
+            typeof this.bot.blockAt === 'function'
+                ? this.bot.blockAt(currentFootPos)
+                : null;
+        const headBlock =
+            typeof this.bot.blockAt === 'function'
+                ? this.bot.blockAt(
+                      new Vec3(
+                          currentFootPos.x,
+                          currentFootPos.y + 1,
+                          currentFootPos.z,
+                      ),
+                  )
+                : null;
+        if (
+            footBlock?.name?.includes('lava') ||
+            headBlock?.name?.includes('lava')
+        ) {
+            return false;
+        }
+
+        const safeDir = this._findSafeBypassDirection(currentFootPos, dy);
+        if (!safeDir) {
+            return false;
+        }
+
+        this.miningVector = safeDir;
+        this.anchorPosition = currentFootPos;
+        if (this.bot.pathfinder) {
+            this.bot.pathfinder.setGoal(null);
+        }
+
+        const { x, y, z } = hazard.position;
+        this.bot.chat(
+            `[Miner] Lava detected at (${x}, ${y}, ${z}). Rerouting to direction (${safeDir.x}, ${safeDir.z}).`,
+        );
+        return true;
+    }
+
+    /**
      * Assertion check for emergency conditions.
      */
     _assertSafeToContinue() {
@@ -1598,6 +1795,9 @@ class AutonomousMiner {
 
         const hazard = this._detectHazards();
         if (hazard) {
+            if (hazard.type === 'LAVA' && this._tryAvoidLava(hazard)) {
+                return;
+            }
             this._triggerHazardEmergency(hazard);
             throw new Error(`Hazard detected: ${hazard.type} (${hazard.name})`);
         }
