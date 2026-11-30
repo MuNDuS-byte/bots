@@ -444,7 +444,7 @@ function createBaseBot(connection, options = {}) {
 
         const bedItem = findBedInInventory();
         if (!bedItem) {
-            bot.chat('I do not have a bed in my inventory.');
+            await sleepInNearbyBed(request);
             return;
         }
 
@@ -482,21 +482,81 @@ function createBaseBot(connection, options = {}) {
                 return;
             }
 
+            const woke = waitForWake();
             await bot.sleep(placedBed);
-            if (request !== sleepRequest && bot.isSleeping) await bot.wake();
-        } catch (error) {
+            if (request !== sleepRequest) {
+                if (bot.isSleeping) await bot.wake();
+                return;
+            }
+
+            await woke;
             if (request !== sleepRequest) return;
 
-            if (error.message === 'there are monsters nearby') {
-                bot.chat('I cannot sleep: monsters are nearby.');
-            } else if (
-                error.message === "it's not night and it's not a thunderstorm"
-            ) {
-                bot.chat('I cannot sleep during the day.');
-            } else {
-                console.error('Could not sleep:', error);
-                bot.chat('I cannot sleep here.');
-            }
+            await pickUpBed(request, spot.footPos);
+        } catch (error) {
+            reportSleepError(request, error);
+        }
+    }
+
+    function waitForWake() {
+        return new Promise((resolve) => bot.once('wake', resolve));
+    }
+
+    async function pickUpBed(request, footPos) {
+        const bedBlock = bot.blockAt(footPos);
+        if (!bedBlock || !bot.isABed(bedBlock)) return;
+
+        await bot.dig(bedBlock, true);
+        if (request !== sleepRequest) return;
+
+        const { x, y, z } = footPos;
+        await bot.pathfinder.goto(new GoalBlock(x, y, z));
+        if (request !== sleepRequest) return;
+
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (request !== sleepRequest) return;
+
+        if (!findBedInInventory()) {
+            bot.chat('I broke the bed but could not pick it up.');
+        }
+    }
+
+    async function sleepInNearbyBed(request) {
+        const bed = bot.findBlock({
+            matching: (block) => block && bot.isABed(block),
+            maxDistance: 20,
+        });
+
+        if (!bed) {
+            bot.chat(
+                'I do not have a bed in my inventory and cannot find one within 20 blocks.',
+            );
+            return;
+        }
+
+        try {
+            const { x, y, z } = bed.position;
+            await bot.pathfinder.goto(new GoalNear(x, y, z, 2));
+            if (request !== sleepRequest) return;
+            await bot.sleep(bot.blockAt(bed.position) || bed);
+            if (request !== sleepRequest && bot.isSleeping) await bot.wake();
+        } catch (error) {
+            reportSleepError(request, error);
+        }
+    }
+
+    function reportSleepError(request, error) {
+        if (request !== sleepRequest) return;
+
+        if (error.message === 'there are monsters nearby') {
+            bot.chat('I cannot sleep: monsters are nearby.');
+        } else if (
+            error.message === "it's not night and it's not a thunderstorm"
+        ) {
+            bot.chat('I cannot sleep during the day.');
+        } else {
+            console.error('Could not sleep:', error);
+            bot.chat('I cannot sleep here.');
         }
     }
 

@@ -18,7 +18,7 @@ The bot stops following.
 
 ## sleep
 
-The bot takes a bed (`*_bed`) from its inventory, places it on a nearby flat surface, and sleeps in it at night or during a thunderstorm. If it has no bed in its inventory, it reports this in chat instead of searching for existing beds.
+The bot takes a bed (`*_bed`) from its inventory, places it on a nearby flat surface, and sleeps in it at night or during a thunderstorm. When it wakes up in the morning, it breaks the bed and picks it back up into its inventory. If it has no bed in its inventory, it looks for an existing bed within 20 blocks and sleeps there (it does not break existing beds). If neither is available, it reports this in chat.
 
 ## give
 

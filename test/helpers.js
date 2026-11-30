@@ -154,6 +154,7 @@ function createFakeBot(username = 'chop') {
         equip: mock.fn(async () => {}),
         look: mock.fn(async () => {}),
         placeBlock: mock.fn(async () => {}),
+        dig: mock.fn(async () => {}),
         findBlock: () => null,
         isABed: (block) => block.name.endsWith('_bed'),
         blockAt: () => null,
