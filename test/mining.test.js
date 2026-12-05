@@ -734,3 +734,158 @@ test('goal-changed error triggered by lava reroute during goto does not cause em
     assert.equal(miner.state, MinerState.DIG_CORRIDOR);
     assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
 });
+
+test('water ahead reroutes miner to a safe side direction instead of emergency stopping', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 40 && pos.z === -2) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1); // Facing north
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Water detected at (0, 40, -2). Rerouting'),
+        ),
+    );
+});
+
+test('water ahead and lava to the right reroutes miner to the left', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 40 && pos.z === -2) {
+            return { position: pos, name: 'flowing_water', boundingBox: 'empty' };
+        }
+        if (pos.x === 2 && pos.y === 40 && pos.z === 0) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [-1, 0]);
+});
+
+test('water in corridor floor reroutes instead of halting or bridging', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+        { name: 'cobblestone', slot: 39, count: 16 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 39 && pos.z === -1) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    const floorPos = vec(0, 39, -1);
+    const status = await miner._handleFloorCheck(floorPos, bot.blockAt(floorPos), 0);
+
+    assert.equal(status, 'rerouted');
+    assert.equal(miner.active, true);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+});
+
+test('miner triggers emergency stop when surrounded by water or already in water', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    bot.blockAt = (pos) => {
+        if (
+            pos.y === 40 &&
+            ((Math.abs(pos.x) === 2 && pos.z === 0) ||
+                (Math.abs(pos.z) === 2 && pos.x === 0))
+        ) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, false);
+    assert.equal(miner.state, MinerState.EMERGENCY_STOP);
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('EMERGENCY STOP! Hazard detected: WATER'),
+        ),
+    );
+
+    // Also halt immediately when bot is already standing in water (isInWater: true)
+    const botInWater = createTestBot();
+    botInWater.entity.position = vec(0, 40, 0);
+    botInWater.entity.isInWater = true;
+    botInWater.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+    botInWater.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 40 && pos.z === -2) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const minerInWater = miningPlugin(botInWater);
+    minerInWater.active = true;
+    minerInWater.state = MinerState.DIG_CORRIDOR;
+    minerInWater.miningVector = vec(0, 0, -1);
+
+    minerInWater._onPhysicsTick();
+
+    assert.equal(minerInWater.active, false);
+    assert.equal(minerInWater.state, MinerState.EMERGENCY_STOP);
+});
