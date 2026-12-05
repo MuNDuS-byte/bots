@@ -668,17 +668,16 @@ function createBaseBot(connection, options = {}) {
         }
     }
 
-    function handleSharedCommand(username, command) {
-        if (command === 'inventory') {
-            const request = inventoryRequest;
-            void showInventory(request).catch((error) => {
-                if (request !== inventoryRequest) return;
-                console.error('Could not show inventory:', error);
-                bot.chat('I could not show my inventory.');
-            });
-            return;
-        }
+    function startInventory() {
+        const request = ++inventoryRequest;
+        void showInventory(request).catch((error) => {
+            if (request !== inventoryRequest) return;
+            console.error('Could not show inventory:', error);
+            bot.chat('I could not show my inventory.');
+        });
+    }
 
+    function handleSharedCommand(username, command) {
         if (command === 'boat') {
             if (bot.isSleeping) {
                 bot.chat('I cannot get into a boat while sleeping.');
@@ -871,6 +870,13 @@ function createBaseBot(connection, options = {}) {
 
         if (command === 'help') {
             showHelp();
+            return;
+        }
+
+        // Like help, inventory is read-only: it works during any other task
+        // without interrupting it or being refused by a bot's busy lock.
+        if (command === 'inventory') {
+            startInventory();
             return;
         }
 

@@ -83,7 +83,6 @@ test('other commands are refused while chopping, except stop chop', () => {
         'follow',
         'stop follow',
         'give',
-        'inventory',
         'sleep',
         'chop',
         'boat',
@@ -104,6 +103,17 @@ test('other commands are refused while chopping, except stop chop', () => {
     );
     assert.deepEqual(bot.pathfinder.goals, []);
     assert.equal(bot.chop.stop.mock.callCount(), 1);
+});
+
+test('inventory works while chopping without being refused or stopping chop', () => {
+    const bot = loadLumberjackBot();
+    bot.chop.active = true;
+    bot.inventory.slots = [null, { name: 'oak_log', displayName: 'Oak Log', count: 5 }];
+
+    say(bot, 'inventory');
+
+    assert.equal(bot.chop.stop.mock.callCount(), 0);
+    assert.deepEqual(bot.chatMessages, ['Inventory: Oak Log x5']);
 });
 
 test('help works while chopping without interrupting chop', () => {

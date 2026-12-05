@@ -695,6 +695,30 @@ test('bot responds to commands prefixed with its own username and ignores other 
     assert.match(bot.chatMessages[0], /^Commands: /);
 });
 
+test('inventory can be called during other tasks without interrupting them', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+    bot.inventory.slots = [null, { name: 'cobblestone', displayName: 'Cobblestone', count: 3 }];
+
+    say(bot, 'follow');
+    const goalCount = bot.pathfinder.goals.length;
+    bot.isSleeping = true;
+
+    say(bot, 'inventory');
+
+    assert.equal(bot.wake.mock.callCount(), 0);
+    assert.equal(bot.pathfinder.goals.length, goalCount);
+    assert.deepEqual(bot.chatMessages, [
+        'Following Steve.',
+        'Inventory: Cobblestone x3',
+    ]);
+
+    // The follow task is still active and can still be stopped normally.
+    say(bot, 'stop follow');
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+    assert.equal(bot.chatMessages.at(-1), 'Stopped following.');
+});
+
 test('digTime normalizes MC 1.21+ enchantment component objects into iterable arrays', () => {
     const bot = createFakeBot('miner');
     const queuedPlugins = [];

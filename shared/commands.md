@@ -38,7 +38,7 @@ The bot finds a lit Nether portal (`nether_portal`) within 32 blocks, walks insi
 
 ## inventory
 
-The bot lists the items it carries. Another command stops the remaining messages.
+The bot lists the items it carries. Works at any time (including while chopping, mining, digging, clearing or sleeping) without interrupting or being refused by the active task. Another command stops the remaining messages.
 
 ## help
 
