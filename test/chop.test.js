@@ -197,6 +197,61 @@ test('ignores trees farther than 10 blocks', async () => {
     ]);
 });
 
+test('a larger radius finds trees the default radius cannot reach', async () => {
+    addTree(world, vec(0, 64, -10));
+    const bot = createBot({ world, items: [AXE] });
+    await bot.chop.start(20);
+    assert.ok(bot.chatMessages.includes('I found a tree. Going to it.'));
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I cannot find a suitable tree within 20 blocks.',
+    );
+    assert.ok(bot.dug.length > 0);
+});
+
+test('a smaller radius ignores trees within the default radius', async () => {
+    addTree(world, vec(0, 64, -3));
+    const bot = createBot({ world, items: [AXE] });
+    await bot.chop.start(5);
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a suitable tree within 5 blocks.',
+    ]);
+    assert.deepEqual(bot.dug, []);
+});
+
+test('radius accepts the boundaries 0 and 300', async () => {
+    addTree(world, vec(0, 64, -250));
+    const zero = createBot({ world, items: [AXE] });
+    await zero.chop.start(0);
+    assert.deepEqual(zero.chatMessages, [
+        'I cannot find a suitable tree within 0 blocks.',
+    ]);
+
+    const max = createBot({ world, items: [AXE] });
+    await max.chop.start(300);
+    assert.ok(max.chatMessages.includes('I found a tree. Going to it.'));
+    assert.equal(
+        max.chatMessages.at(-1),
+        'I cannot find a suitable tree within 300 blocks.',
+    );
+});
+
+test('rejects a radius outside 0..300 or not an integer without starting', async () => {
+    addTree(world, vec(0, 64, 0));
+    for (const radius of [-1, 301, 1000, 2.5, NaN, Infinity, '5', null]) {
+        const bot = createBot({ world, items: [AXE] });
+        await bot.chop.start(radius);
+        assert.deepEqual(
+            bot.chatMessages,
+            ['Usage: chop [radius] (radius is an integer from 0 to 300).'],
+            String(radius),
+        );
+        assert.equal(bot.chop.active, false);
+        assert.deepEqual(bot.gotoGoals, []);
+        assert.deepEqual(bot.dug, []);
+    }
+});
+
 test('refuses to chop without an axe', async () => {
     addTree(world, vec(0, 64, 0));
     const bot = createBot({ world });

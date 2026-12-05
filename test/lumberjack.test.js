@@ -32,6 +32,7 @@ function loadLumberjackBot() {
             active: false,
             start: mock.fn(async () => {}),
             stop: mock.fn(),
+            isValidRadius: (r) => Number.isInteger(r) && r >= 0 && r <= 300,
         };
     });
     delete require.cache[SHARED_PATH];
@@ -63,6 +64,63 @@ test('chop starts the chop task and stops following', () => {
     assert.equal(bot.chop.start.mock.callCount(), 1);
     assert.equal(bot.pathfinder.goals.at(-1).goal, null);
     assert.deepEqual(bot.chatMessages, ['Following Steve.']);
+});
+
+test('chop without a radius uses the default radius', () => {
+    const bot = loadLumberjackBot();
+    say(bot, 'chop');
+    assert.equal(bot.chop.start.mock.callCount(), 1);
+    assert.deepEqual(bot.chop.start.mock.calls[0].arguments, [undefined]);
+});
+
+test('chop <radius> starts chopping with that radius, including 0 and 300', () => {
+    const bot = loadLumberjackBot();
+    say(bot, 'chop 50');
+    say(bot, '  CHOP   300 ');
+    say(bot, 'chop 0');
+    // Bot name prefix still works, even though the bot is named "chop".
+    say(bot, 'chop chop 25');
+
+    assert.deepEqual(
+        bot.chop.start.mock.calls.map((c) => c.arguments),
+        [[50], [300], [0], [25]],
+    );
+    assert.deepEqual(bot.chatMessages, []);
+});
+
+test('invalid chop radius reports usage without cancelling other tasks', () => {
+    const bot = loadLumberjackBot();
+    addPlayer(bot);
+    say(bot, 'follow');
+    const goalCount = bot.pathfinder.goals.length;
+
+    for (const command of ['chop 301', 'chop -1', 'chop abc', 'chop 5 6', 'chop 2.5', 'chop 99999999999999999999']) {
+        say(bot, command);
+    }
+
+    // Every invalid radius is forwarded to the plugin as NaN, which rejects it.
+    assert.equal(bot.chop.start.mock.callCount(), 6);
+    assert.ok(
+        bot.chop.start.mock.calls.every((c) => Number.isNaN(c.arguments[0])),
+    );
+    // Following was not cancelled by the rejected commands.
+    assert.equal(bot.pathfinder.goals.length, goalCount);
+});
+
+test('chop <radius> is refused while sleeping or already chopping', () => {
+    const bot = loadLumberjackBot();
+    bot.isSleeping = true;
+    say(bot, 'chop 50');
+    assert.deepEqual(bot.chatMessages, ['I cannot chop while sleeping.']);
+
+    bot.isSleeping = false;
+    bot.chatMessages.length = 0;
+    bot.chop.active = true;
+    say(bot, 'chop 50');
+    assert.deepEqual(bot.chatMessages, [
+        'I am busy chopping a tree. Use "stop chop" first.',
+    ]);
+    assert.equal(bot.chop.start.mock.callCount(), 0);
 });
 
 test('chop is refused while sleeping', () => {
@@ -124,7 +182,7 @@ test('help works while chopping without interrupting chop', () => {
 
     assert.equal(bot.chop.stop.mock.callCount(), 0);
     assert.deepEqual(bot.chatMessages, [
-        'Commands: come, follow, stop follow, sleep, give, boat, cart, portal, inventory, chop, stop chop, help',
+        'Commands: come, follow, stop follow, sleep, give, boat, cart, portal, inventory, chop, chop <radius>, stop chop, help',
     ]);
 });
 

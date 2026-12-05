@@ -3,6 +3,10 @@ const {
     goals: { GoalNear, GoalFollow },
 } = require('mineflayer-pathfinder');
 
+const DEFAULT_RADIUS = 10;
+const MIN_RADIUS = 0;
+const MAX_RADIUS = 300;
+
 function isSmallTree(bot, block) {
     const ground = bot.blockAt(block.position.offset(0, -1, 0));
     if (
@@ -58,9 +62,24 @@ module.exports = function chop(bot) {
     let request = 0;
     let previousMovements;
 
-    bot.chop = { active: false, start, stop };
+    bot.chop = { active: false, start, stop, isValidRadius };
 
-    async function start() {
+    function isValidRadius(radius) {
+        return (
+            Number.isInteger(radius) &&
+            radius >= MIN_RADIUS &&
+            radius <= MAX_RADIUS
+        );
+    }
+
+    async function start(radius = DEFAULT_RADIUS) {
+        if (!isValidRadius(radius)) {
+            bot.chat(
+                `Usage: chop [radius] (radius is an integer from ${MIN_RADIUS} to ${MAX_RADIUS}).`,
+            );
+            return;
+        }
+
         const currentRequest = ++request;
 
         try {
@@ -76,12 +95,14 @@ module.exports = function chop(bot) {
                 const tree = bot.findBlock({
                     matching: logs,
                     useExtraInfo: (block) => isSmallTree(bot, block),
-                    maxDistance: 10,
+                    maxDistance: radius,
                 });
 
                 if (!tree) {
                     stop(false);
-                    bot.chat('I cannot find a suitable tree within 10 blocks.');
+                    bot.chat(
+                        `I cannot find a suitable tree within ${radius} blocks.`,
+                    );
                     return;
                 }
 
