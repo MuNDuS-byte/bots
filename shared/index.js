@@ -864,9 +864,20 @@ function createBaseBot(connection, options = {}) {
 
         const normalized = message.trim().toLowerCase().replace(/\s+/g, ' ');
         const botPrefix = `${String(bot.username || '').toLowerCase()} `;
-        const command = normalized.startsWith(botPrefix)
+        const isKnownCommand = (candidate) =>
+            candidate === 'help' ||
+            candidate === 'inventory' ||
+            isSharedCommand(candidate) ||
+            isBotCommand(candidate);
+        // Strip the bot's own name prefix only when the rest is a real command,
+        // so a bot named like its command (e.g. "chop" + "chop 50") still works.
+        const stripped = normalized.startsWith(botPrefix)
             ? normalized.slice(botPrefix.length)
-            : normalized;
+            : null;
+        const command =
+            stripped !== null && isKnownCommand(stripped)
+                ? stripped
+                : normalized;
 
         if (command === 'help') {
             showHelp();

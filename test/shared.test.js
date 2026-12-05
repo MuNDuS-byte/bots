@@ -695,6 +695,34 @@ test('bot responds to commands prefixed with its own username and ignores other 
     assert.match(bot.chatMessages[0], /^Commands: /);
 });
 
+test('name prefix is stripped only when the rest is a known command', () => {
+    const bot = createFakeBot('chop');
+    installPathfinderMock();
+    mockModule('mineflayer', { createBot: () => bot });
+    delete require.cache[SHARED_PATH];
+    const { createBaseBot } = require(SHARED_PATH);
+
+    const received = [];
+    createBaseBot(
+        { username: 'chop' },
+        {
+            isBotCommand: (c) => c === 'chop' || c.startsWith('chop '),
+            onCommand: ({ command }) => {
+                received.push(command);
+                return true;
+            },
+        },
+    );
+
+    say(bot, 'chop');
+    say(bot, 'chop 50');
+    say(bot, 'chop chop 50');
+    say(bot, 'chop come');
+    say(bot, 'hello');
+
+    assert.deepEqual(received, ['chop', 'chop 50', 'chop 50', 'come']);
+});
+
 test('inventory can be called during other tasks without interrupting them', () => {
     const bot = loadSharedBot();
     addPlayer(bot);
