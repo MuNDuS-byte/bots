@@ -22,7 +22,7 @@ The bot takes a bed (`*_bed`) from its inventory, places it on a nearby flat sur
 
 ## give
 
-The bot drops its items in front of itself, keeping all axes and food.
+The bot drops its items in front of itself, keeping all axes, beds, and food (plus any bot-specific essential tools).
 
 ## boat
 

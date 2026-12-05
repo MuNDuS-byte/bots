@@ -183,16 +183,18 @@ test('long inventories list every item', async (t) => {
     for (const name of names) assert.ok(text.includes(`${name} x1`), name);
 });
 
-test('give drops everything except axes and food', async () => {
+test('give drops everything except axes, beds, and food', async () => {
     const bot = loadSharedBot();
     bot.inventory.slots = [
         null,
         { name: 'oak_log', count: 10 },
         { name: 'iron_axe', count: 1 },
+        { name: 'red_bed', count: 1 },
         { name: 'bread', count: 3 },
         { name: 'cobblestone', count: 64 },
         null,
         { name: 'cooked_beef', count: 2 },
+        { name: 'white_bed', count: 1 },
         { name: 'iron_pickaxe', count: 1 },
     ];
 

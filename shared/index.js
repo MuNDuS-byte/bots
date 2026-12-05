@@ -173,6 +173,7 @@ function createBaseBot(connection, options = {}) {
         helpCommands = [],
         isBotCommand = () => false,
         onCommand = null,
+        keepItem = () => false,
     } = options;
 
     const fullConnection = { ...DEFAULT_CONNECTION, ...connection };
@@ -475,7 +476,9 @@ function createBaseBot(connection, options = {}) {
                 (item) =>
                     item &&
                     !item.name.endsWith('_axe') &&
-                    !bot.registry.foodsByName[item.name],
+                    !item.name.endsWith('_bed') &&
+                    !bot.registry.foodsByName[item.name] &&
+                    !keepItem(item, bot),
             );
 
         for (const item of items) {
