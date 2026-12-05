@@ -252,6 +252,99 @@ test('rejects a radius outside 0..300 or not an integer without starting', async
     }
 });
 
+test('detects trees symmetrically in all horizontal directions (front, back, left, right, diagonal)', async () => {
+    const directions = [
+        ['front (-Z)', vec(0, 64, -10)],
+        ['back (+Z)', vec(0, 64, 10)],
+        ['left (-X)', vec(-10, 64, 0)],
+        ['right (+X)', vec(10, 64, 0)],
+        ['diagonal (+X, +Z)', vec(7, 64, 7)],
+        ['diagonal (-X, -Z) with elevation', vec(-7, 68, -7)],
+    ];
+
+    for (const [label, treePos] of directions) {
+        const localWorld = createWorld();
+        addTree(localWorld, treePos);
+        const bot = createBot({ world: localWorld, items: [AXE] });
+        bot.entity.position = vec(0.5, 64, 0.5);
+        bot.findBlocks = ({ point, matching, useExtraInfo, maxDistance, count }) => {
+            const matches = localWorld
+                .all()
+                .filter((b) => matching.includes(b.type))
+                .filter((b) => b.position.distanceTo(point) <= maxDistance)
+                .filter((b) => useExtraInfo(b))
+                .map((b) => b.position);
+            return matches.slice(0, count);
+        };
+
+        await bot.chop.start(10);
+
+        assert.ok(
+            bot.dug.length > 0,
+            `Expected to find and chop tree in direction: ${label}`,
+        );
+    }
+});
+
+test('picks the closer tree behind the bot across a chunk boundary instead of a farther tree in front', async () => {
+    // Bot stands at x=15, z=15 (near +X/+Z edge of chunk 0,0).
+    // Farther tree is in front inside the same chunk; closer tree is behind in the next chunk.
+    const farInFront = vec(7, 64, 15); // distance 8 (chunk 0,0)
+    const closeBehind = vec(18, 64, 15); // distance 3 (chunk 1,0)
+    addTree(world, farInFront);
+    addTree(world, closeBehind);
+
+    const bot = createBot({ world, items: [AXE] });
+    bot.entity.position = vec(15.5, 64, 15.5);
+
+    // Simulate Mineflayer's findBlocks returning chunk-0 matches first before chunk-1
+    bot.findBlocks = ({ point, matching, useExtraInfo, maxDistance, count }) => {
+        assert.equal(count, Infinity);
+        assert.ok(maxDistance >= 10);
+        const matches = world
+            .all()
+            .filter((b) => matching.includes(b.type))
+            .filter((b) => b.position.distanceTo(point) <= maxDistance)
+            .filter((b) => useExtraInfo(b))
+            .map((b) => b.position);
+        // Deliberately put the farther tree first to prove chop.js sorts all candidates
+        matches.sort((a, b) => a.x - b.x);
+        return matches;
+    };
+
+    const firstChops = [];
+    const origDig = bot.dig;
+    bot.dig = async (block) => {
+        if (firstChops.length < 4) firstChops.push(block.position.toArray());
+        await origDig(block);
+    };
+
+    await bot.chop.start(10);
+
+    // The closer tree at x=18 (behind) must be chopped BEFORE the farther tree at x=7
+    assert.deepEqual(firstChops[0], [18, 64, 15]);
+});
+
+test('radius 0 does not fall back to Mineflayer default 16-block search', async () => {
+    addTree(world, vec(0, 64, -5));
+    const bot = createBot({ world, items: [AXE] });
+    bot.entity.position = vec(0.5, 64, 0.5);
+    bot.findBlocks = ({ point, matching, useExtraInfo, maxDistance }) =>
+        world
+            .all()
+            .filter((b) => matching.includes(b.type))
+            .filter((b) => b.position.distanceTo(point) <= (maxDistance || 16))
+            .filter((b) => useExtraInfo(b))
+            .map((b) => b.position);
+
+    await bot.chop.start(0);
+
+    assert.deepEqual(bot.dug, []);
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot find a suitable tree within 0 blocks.',
+    ]);
+});
+
 test('refuses to chop without an axe', async () => {
     addTree(world, vec(0, 64, 0));
     const bot = createBot({ world });

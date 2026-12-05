@@ -7,6 +7,44 @@ const DEFAULT_RADIUS = 10;
 const MIN_RADIUS = 0;
 const MAX_RADIUS = 300;
 
+function horizontalDistance(a, b) {
+    return Math.hypot(a.x - b.x, a.z - b.z);
+}
+
+function findNearestTree(bot, logs, radius) {
+    const origin = bot.entity.position.floored();
+    const withinCircle = (block) =>
+        horizontalDistance(origin, block.position) <= radius &&
+        isSmallTree(bot, block);
+
+    if (typeof bot.findBlocks === 'function') {
+        const searchMaxDistance =
+            radius === 0 ? 16 : Math.ceil(radius * Math.SQRT2) + 32;
+        const positions = bot.findBlocks({
+            point: origin,
+            matching: logs,
+            useExtraInfo: withinCircle,
+            maxDistance: searchMaxDistance,
+            count: Infinity,
+        });
+        if (positions.length === 0) return null;
+
+        positions.sort(
+            (a, b) =>
+                horizontalDistance(origin, a) - horizontalDistance(origin, b) ||
+                a.distanceTo(origin) - b.distanceTo(origin),
+        );
+        return bot.blockAt(positions[0]);
+    }
+
+    return bot.findBlock({
+        point: origin,
+        matching: logs,
+        useExtraInfo: withinCircle,
+        maxDistance: radius,
+    });
+}
+
 function isSmallTree(bot, block) {
     const ground = bot.blockAt(block.position.offset(0, -1, 0));
     if (
@@ -92,11 +130,7 @@ module.exports = function chop(bot) {
                 .map((block) => block.id);
 
             while (currentRequest === request) {
-                const tree = bot.findBlock({
-                    matching: logs,
-                    useExtraInfo: (block) => isSmallTree(bot, block),
-                    maxDistance: radius,
-                });
+                const tree = findNearestTree(bot, logs, radius);
 
                 if (!tree) {
                     stop(false);
