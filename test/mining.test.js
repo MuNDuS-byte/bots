@@ -889,3 +889,104 @@ test('miner triggers emergency stop when surrounded by water or already in water
     assert.equal(minerInWater.active, false);
     assert.equal(minerInWater.state, MinerState.EMERGENCY_STOP);
 });
+
+test('water wall ahead with lateral water does not block turning into a safe side corridor', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    // Water directly ahead at (0, 40, -2) plus lateral water at (2, 40, -1)
+    // that previously caused _detectHazards(East) to reject East at dist=2, lat=-1.
+    bot.blockAt = (pos) => {
+        if (
+            (pos.x === 0 && pos.y === 40 && pos.z === -2) ||
+            (pos.x === 2 && pos.y === 40 && pos.z === -1)
+        ) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1); // Facing north
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+
+    // Subsequent tick along East must not re-detect the lateral water at (2, 40, -1)
+    miner._onPhysicsTick();
+    assert.equal(miner.active, true);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+});
+
+test('water reservoir 2 blocks below floor (dy=-2) does not trigger false emergency stop', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    // Solid stone floor at y=39 everywhere, underground water layer at y=38 (dy=-2),
+    // plus water ahead at (0, 40, -2) to force a reroute.
+    bot.blockAt = (pos) => {
+        if (pos.y === 38) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        if (pos.x === 0 && pos.y === 40 && pos.z === -2) {
+            return { position: pos, name: 'water', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+});
+
+test('lava detection still checks lateral (lat=±1) and deep (dy=-2) blocks unchanged', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.miningVector = vec(0, 0, -1);
+
+    // Lateral lava at (1, 15, -2) (lat=1)
+    bot.blockAt = (pos) => {
+        if (pos.x === 1 && pos.y === 15 && pos.z === -2) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+    const latLava = miner._detectHazards();
+    assert.ok(latLava);
+    assert.equal(latLava.type, 'LAVA');
+
+    // Deep lava at (0, 13, -1) (dy=-2)
+    bot.blockAt = (pos) => {
+        if (pos.x === 0 && pos.y === 13 && pos.z === -1) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+    const deepLava = miner._detectHazards();
+    assert.ok(deepLava);
+    assert.equal(deepLava.type, 'LAVA');
+});

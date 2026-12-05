@@ -1616,10 +1616,12 @@ class AutonomousMiner {
 
                     const block = typeof this.bot.blockAt === 'function' ? this.bot.blockAt(checkPos) : null;
                     if (block && this.config.fluidBlocks.has(block.name)) {
+                        const isLava = block.name.includes('lava');
+                        if (!isLava && (lat !== 0 || dy < -1)) {
+                            continue;
+                        }
                         return {
-                            type: block.name.includes('lava')
-                                ? 'LAVA'
-                                : 'WATER',
+                            type: isLava ? 'LAVA' : 'WATER',
                             name: block.name,
                             position: checkPos,
                         };
