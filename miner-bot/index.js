@@ -11,6 +11,13 @@ const connection = {
 createBaseBot(connection, {
     plugins: [miningPlugin],
     helpCommands: ['!mine start', '!mine start <ore>', '!mine stop'],
+    keepItem(item) {
+        return (
+            item.name.endsWith('_pickaxe') ||
+            item.name.endsWith('_shovel') ||
+            item.name === 'torch'
+        );
+    },
     isBotCommand(command) {
         return (
             command === '!mine stop' ||
