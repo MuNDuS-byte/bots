@@ -173,6 +173,7 @@ function createBaseBot(connection, options = {}) {
         helpCommands = [],
         isBotCommand = () => false,
         onCommand = null,
+        keepItem = () => false,
     } = options;
 
     const fullConnection = { ...DEFAULT_CONNECTION, ...connection };
@@ -475,7 +476,9 @@ function createBaseBot(connection, options = {}) {
                 (item) =>
                     item &&
                     !item.name.endsWith('_axe') &&
-                    !bot.registry.foodsByName[item.name],
+                    !item.name.endsWith('_bed') &&
+                    !bot.registry.foodsByName[item.name] &&
+                    !keepItem(item, bot),
             );
 
         for (const item of items) {
@@ -668,17 +671,16 @@ function createBaseBot(connection, options = {}) {
         }
     }
 
-    function handleSharedCommand(username, command) {
-        if (command === 'inventory') {
-            const request = inventoryRequest;
-            void showInventory(request).catch((error) => {
-                if (request !== inventoryRequest) return;
-                console.error('Could not show inventory:', error);
-                bot.chat('I could not show my inventory.');
-            });
-            return;
-        }
+    function startInventory() {
+        const request = ++inventoryRequest;
+        void showInventory(request).catch((error) => {
+            if (request !== inventoryRequest) return;
+            console.error('Could not show inventory:', error);
+            bot.chat('I could not show my inventory.');
+        });
+    }
 
+    function handleSharedCommand(username, command) {
         if (command === 'boat') {
             if (bot.isSleeping) {
                 bot.chat('I cannot get into a boat while sleeping.');
@@ -865,12 +867,30 @@ function createBaseBot(connection, options = {}) {
 
         const normalized = message.trim().toLowerCase().replace(/\s+/g, ' ');
         const botPrefix = `${String(bot.username || '').toLowerCase()} `;
-        const command = normalized.startsWith(botPrefix)
+        const isKnownCommand = (candidate) =>
+            candidate === 'help' ||
+            candidate === 'inventory' ||
+            isSharedCommand(candidate) ||
+            isBotCommand(candidate);
+        // Strip the bot's own name prefix only when the rest is a real command,
+        // so a bot named like its command (e.g. "chop" + "chop 50") still works.
+        const stripped = normalized.startsWith(botPrefix)
             ? normalized.slice(botPrefix.length)
-            : normalized;
+            : null;
+        const command =
+            stripped !== null && isKnownCommand(stripped)
+                ? stripped
+                : normalized;
 
         if (command === 'help') {
             showHelp();
+            return;
+        }
+
+        // Like help, inventory is read-only: it works during any other task
+        // without interrupting it or being refused by a bot's busy lock.
+        if (command === 'inventory') {
+            startInventory();
             return;
         }
 

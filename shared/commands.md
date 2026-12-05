@@ -22,7 +22,7 @@ The bot takes a bed (`*_bed`) from its inventory, places it on a nearby flat sur
 
 ## give
 
-The bot drops its items in front of itself, keeping all axes and food.
+The bot drops its items in front of itself, keeping all axes, beds, and food (plus any bot-specific essential tools).
 
 ## boat
 
@@ -38,7 +38,7 @@ The bot finds a lit Nether portal (`nether_portal`) within 32 blocks, walks insi
 
 ## inventory
 
-The bot lists the items it carries. Another command stops the remaining messages.
+The bot lists the items it carries. Works at any time (including while chopping, mining, digging, clearing or sleeping) without interrupting or being refused by the active task. Another command stops the remaining messages.
 
 ## help
 

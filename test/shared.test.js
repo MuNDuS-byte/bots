@@ -183,16 +183,18 @@ test('long inventories list every item', async (t) => {
     for (const name of names) assert.ok(text.includes(`${name} x1`), name);
 });
 
-test('give drops everything except axes and food', async () => {
+test('give drops everything except axes, beds, and food', async () => {
     const bot = loadSharedBot();
     bot.inventory.slots = [
         null,
         { name: 'oak_log', count: 10 },
         { name: 'iron_axe', count: 1 },
+        { name: 'red_bed', count: 1 },
         { name: 'bread', count: 3 },
         { name: 'cobblestone', count: 64 },
         null,
         { name: 'cooked_beef', count: 2 },
+        { name: 'white_bed', count: 1 },
         { name: 'iron_pickaxe', count: 1 },
     ];
 
@@ -693,6 +695,58 @@ test('bot responds to commands prefixed with its own username and ignores other 
     bot.chatMessages.length = 0;
     say(bot, 'helper help');
     assert.match(bot.chatMessages[0], /^Commands: /);
+});
+
+test('name prefix is stripped only when the rest is a known command', () => {
+    const bot = createFakeBot('chop');
+    installPathfinderMock();
+    mockModule('mineflayer', { createBot: () => bot });
+    delete require.cache[SHARED_PATH];
+    const { createBaseBot } = require(SHARED_PATH);
+
+    const received = [];
+    createBaseBot(
+        { username: 'chop' },
+        {
+            isBotCommand: (c) => c === 'chop' || c.startsWith('chop '),
+            onCommand: ({ command }) => {
+                received.push(command);
+                return true;
+            },
+        },
+    );
+
+    say(bot, 'chop');
+    say(bot, 'chop 50');
+    say(bot, 'chop chop 50');
+    say(bot, 'chop come');
+    say(bot, 'hello');
+
+    assert.deepEqual(received, ['chop', 'chop 50', 'chop 50', 'come']);
+});
+
+test('inventory can be called during other tasks without interrupting them', () => {
+    const bot = loadSharedBot();
+    addPlayer(bot);
+    bot.inventory.slots = [null, { name: 'cobblestone', displayName: 'Cobblestone', count: 3 }];
+
+    say(bot, 'follow');
+    const goalCount = bot.pathfinder.goals.length;
+    bot.isSleeping = true;
+
+    say(bot, 'inventory');
+
+    assert.equal(bot.wake.mock.callCount(), 0);
+    assert.equal(bot.pathfinder.goals.length, goalCount);
+    assert.deepEqual(bot.chatMessages, [
+        'Following Steve.',
+        'Inventory: Cobblestone x3',
+    ]);
+
+    // The follow task is still active and can still be stopped normally.
+    say(bot, 'stop follow');
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+    assert.equal(bot.chatMessages.at(-1), 'Stopped following.');
 });
 
 test('digTime normalizes MC 1.21+ enchantment component objects into iterable arrays', () => {
