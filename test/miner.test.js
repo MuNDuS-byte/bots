@@ -187,3 +187,23 @@ test('help works while mining without interrupting mining', () => {
         'Commands: come, follow, stop follow, sleep, give, boat, cart, portal, inventory, !mine start, !mine start <ore>, !mine stop, help',
     ]);
 });
+
+test('give on miner keeps pickaxes, shovels, torches, beds, axes, and food', async () => {
+    const bot = loadMinerBot();
+    bot.inventory.slots = [
+        null,
+        { name: 'diamond_pickaxe', count: 1 },
+        { name: 'iron_shovel', count: 1 },
+        { name: 'torch', count: 64 },
+        { name: 'red_bed', count: 1 },
+        { name: 'bread', count: 5 },
+        { name: 'ancient_debris', count: 3 },
+        { name: 'netherrack', count: 64 },
+        { name: 'raw_iron', count: 12 },
+    ];
+
+    say(bot, 'give');
+    await flush();
+
+    assert.deepEqual(bot.tossed, ['ancient_debris', 'netherrack', 'raw_iron']);
+});

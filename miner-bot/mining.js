@@ -347,7 +347,7 @@ class AutonomousMiner {
         // 2. Continuous Hazard Detection (Lava, Water, Hostile Mobs)
         const hazard = this._detectHazards();
         if (hazard) {
-            if (hazard.type === 'LAVA' && this._tryAvoidLava(hazard)) {
+            if (this._tryAvoidFluid(hazard)) {
                 return;
             }
             this._triggerHazardEmergency(hazard);
@@ -676,7 +676,7 @@ class AutonomousMiner {
                       );
 
             const stepBlocks = [clearancePos, nextHeadPos, nextFootPos];
-            let stepBlockedByLava = false;
+            let stepBlockedByFluid = false;
             for (const pos of stepBlocks) {
                 if (this._hasAdjacentFluid(pos)) {
                     const fluidHazard = this._findAdjacentFluidDetails(pos) || {
@@ -684,18 +684,15 @@ class AutonomousMiner {
                         name: 'water/lava',
                         position: pos,
                     };
-                    if (
-                        fluidHazard.type === 'LAVA' &&
-                        this._tryAvoidLava(fluidHazard, dy)
-                    ) {
-                        stepBlockedByLava = true;
+                    if (this._tryAvoidFluid(fluidHazard, dy)) {
+                        stepBlockedByFluid = true;
                         break;
                     }
                     this._triggerHazardEmergency(fluidHazard);
                     return;
                 }
             }
-            if (stepBlockedByLava) {
+            if (stepBlockedByFluid) {
                 continue;
             }
 
@@ -1059,10 +1056,7 @@ class AutonomousMiner {
                         name: 'water/lava',
                         position: nextFootPos,
                     };
-                if (
-                    fluidHazard.type === 'LAVA' &&
-                    this._tryAvoidLava(fluidHazard, 0)
-                ) {
+                if (this._tryAvoidFluid(fluidHazard, 0)) {
                     continue;
                 }
                 this._triggerHazardEmergency(fluidHazard);
@@ -1219,10 +1213,7 @@ class AutonomousMiner {
                         name: 'water/lava',
                         position: pos,
                     };
-                    if (
-                        hazard.type === 'LAVA' &&
-                        this._tryAvoidLava(hazard, dy)
-                    ) {
+                    if (this._tryAvoidFluid(hazard, dy)) {
                         return false;
                     }
                     this._triggerHazardEmergency(hazard);
@@ -1294,10 +1285,7 @@ class AutonomousMiner {
             if (headNeedsDig) {
                 if (this._hasAdjacentFluid(headPos)) {
                     const hazard = this._findAdjacentFluidDetails(headPos);
-                    if (
-                        hazard?.type === 'LAVA' &&
-                        this._tryAvoidLava(hazard, 0)
-                    ) {
+                    if (this._tryAvoidFluid(hazard, 0)) {
                         return false;
                     }
                     this._triggerHazardEmergency(hazard);
@@ -1315,10 +1303,7 @@ class AutonomousMiner {
                 if (refreshedFoot && refreshedFoot.boundingBox !== 'empty') {
                     if (this._hasAdjacentFluid(footPos)) {
                         const hazard = this._findAdjacentFluidDetails(footPos);
-                        if (
-                            hazard?.type === 'LAVA' &&
-                            this._tryAvoidLava(hazard, 0)
-                        ) {
+                        if (this._tryAvoidFluid(hazard, 0)) {
                             return false;
                         }
                         this._triggerHazardEmergency(hazard);
@@ -1999,12 +1984,12 @@ class AutonomousMiner {
             floorBlock && this.config.fluidBlocks.has(floorBlock.name),
         );
         const floorHazard = {
-            type: isLava ? 'LAVA' : 'FLOOR_HAZARD',
+            type: isLava ? 'LAVA' : isFluid ? 'WATER' : 'FLOOR_HAZARD',
             name: floorBlock ? floorBlock.name : 'void',
             position: nextFloorPos,
         };
 
-        if (isLava) {
+        if (isFluid) {
             if (this._tryAvoidObstacle(floorHazard, dy)) {
                 return 'rerouted';
             }
@@ -2043,7 +2028,7 @@ class AutonomousMiner {
             return false;
         }
 
-        if (this.bot.entity?.isInLava) {
+        if (this.bot.entity?.isInLava || this.bot.entity?.isInWater) {
             return false;
         }
 
@@ -2067,8 +2052,8 @@ class AutonomousMiner {
                   )
                 : null;
         if (
-            footBlock?.name?.includes('lava') ||
-            headBlock?.name?.includes('lava')
+            (footBlock && this.config.fluidBlocks.has(footBlock.name)) ||
+            (headBlock && this.config.fluidBlocks.has(headBlock.name))
         ) {
             return false;
         }
@@ -2093,11 +2078,26 @@ class AutonomousMiner {
         const label =
             hazard.type === 'LAVA'
                 ? 'Lava'
-                : `Floor gap (${hazard.name})`;
+                : hazard.type === 'WATER'
+                  ? 'Water'
+                  : `Floor gap (${hazard.name})`;
         this.bot.chat(
             `[Miner] ${label} detected at (${x}, ${y}, ${z}). Rerouting to direction (${safeDir.x}, ${safeDir.z}).`,
         );
         return true;
+    }
+
+    /**
+     * Attempts to reroute around detected lava or water instead of halting.
+     * @param {{ type: string, name: string, position: Vec3 }} hazard
+     * @param {number} [dy=0]
+     * @returns {boolean}
+     */
+    _tryAvoidFluid(hazard, dy = 0) {
+        if (hazard?.type !== 'LAVA' && hazard?.type !== 'WATER') {
+            return false;
+        }
+        return this._tryAvoidObstacle(hazard, dy);
     }
 
     /**
@@ -2126,7 +2126,7 @@ class AutonomousMiner {
 
         const hazard = this._detectHazards();
         if (hazard) {
-            if (hazard.type === 'LAVA' && this._tryAvoidLava(hazard)) {
+            if (this._tryAvoidFluid(hazard)) {
                 return;
             }
             this._triggerHazardEmergency(hazard);

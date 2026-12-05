@@ -1,6 +1,6 @@
 # Miner Bot Commands
 
-Includes all [shared commands](../shared/commands.md) (`come`, `follow`, `stop follow`, `sleep`, `give`, `boat`, `portal`, `inventory`).
+Includes all [shared commands](../shared/commands.md) (`come`, `follow`, `stop follow`, `sleep`, `give`, `boat`, `cart`, `portal`, `inventory`, `help`). When `give` is used on the miner bot, it additionally keeps pickaxes, shovels, and torches in its inventory.
 
 ## !mine start
 
