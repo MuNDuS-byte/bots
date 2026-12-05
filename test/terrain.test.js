@@ -135,7 +135,6 @@ test('other commands are refused while clearing, except stop clear and help', ()
         'follow',
         'stop follow',
         'give',
-        'inventory',
         'sleep',
         'boat',
         'cart',
@@ -164,6 +163,19 @@ test('other commands are refused while clearing, except stop clear and help', ()
 
     say(bot, 'stop clear');
     assert.equal(bot.worldEdit.stop.mock.callCount(), 1);
+});
+
+test('inventory works while clearing or digging without interrupting either', () => {
+    const bot = loadTerrainBot();
+    bot.inventory.slots = [null, { name: 'dirt', displayName: 'Dirt', count: 7 }];
+
+    bot.worldEdit.active = true;
+    bot.digForward.active = true;
+    say(bot, 'inventory');
+
+    assert.equal(bot.worldEdit.stop.mock.callCount(), 0);
+    assert.equal(bot.digForward.stop.mock.callCount(), 0);
+    assert.deepEqual(bot.chatMessages, ['Inventory: Dirt x7']);
 });
 
 test('terrain bot ignores lumberjack and miner commands', () => {

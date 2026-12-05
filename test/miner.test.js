@@ -165,6 +165,17 @@ test('miner bot ignores lumberjack and tunneler commands', async () => {
     assert.deepEqual(bot.chatMessages, []);
 });
 
+test('inventory works while mining without interrupting mining', () => {
+    const bot = loadMinerBot();
+    bot.mining.active = true;
+    bot.inventory.slots = [null, { name: 'torch', displayName: 'Torch', count: 12 }];
+
+    say(bot, 'inventory');
+
+    assert.equal(bot.mining.stop.mock.callCount(), 0);
+    assert.deepEqual(bot.chatMessages, ['Inventory: Torch x12']);
+});
+
 test('help works while mining without interrupting mining', () => {
     const bot = loadMinerBot();
     bot.mining.active = true;
