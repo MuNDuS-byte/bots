@@ -636,3 +636,101 @@ test('RETURN_TO_ANCHOR shifts anchor to nearest safe floor when original anchor 
         ),
     );
 });
+
+test('cursor selectedItem is counted so mid-equip swaps do not falsely trigger depletion', () => {
+    const bot = createTestBot();
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+
+    // Torches temporarily moved to cursor (selectedItem) during bot.equip()
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+    ];
+    bot.inventory.selectedItem = { name: 'torch', count: 64 };
+
+    assert.equal(miner._checkRuntimeDepletion(), null);
+    assert.equal(miner._getTorchCount(), 64);
+});
+
+test('transient inventory slot swap does not halt miner while genuine depletion does after debounce', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bot = createTestBot();
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+
+    // Simulate 1-packet gap where torches disappear during slot swap
+    let hasTorches = false;
+    bot.inventory.items = () =>
+        hasTorches
+            ? [
+                  { name: 'diamond_pickaxe', slot: 36, count: 1 },
+                  { name: 'iron_shovel', slot: 37, count: 1 },
+                  { name: 'torch', slot: 38, count: 32 },
+              ]
+            : [
+                  { name: 'diamond_pickaxe', slot: 36, count: 1 },
+                  { name: 'iron_shovel', slot: 37, count: 1 },
+              ];
+
+    miner._onInventoryChange();
+    t.mock.timers.tick(100);
+    // Second packet arrives: torches are back in the target slot
+    hasTorches = true;
+    miner._onInventoryChange();
+    t.mock.timers.tick(500);
+
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+
+    // Now torches genuinely run out and stay at 0 past 400ms
+    hasTorches = false;
+    miner._onInventoryChange();
+    t.mock.timers.tick(450);
+
+    assert.equal(miner.active, false);
+    assert.equal(miner.state, MinerState.EMERGENCY_STOP);
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('RUNTIME DEPLETION HALT: Out of torch (0 remaining)!'),
+        ),
+    );
+});
+
+test('goal-changed error triggered by lava reroute during goto does not cause emergency stop', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 15, 0);
+    bot.inventory.items = () => [
+        { name: 'diamond_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    let lavaAppeared = false;
+    bot.blockAt = (pos) => {
+        if (lavaAppeared && pos.x === 0 && pos.y === 15 && pos.z === -2) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'netherrack', boundingBox: 'block' };
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    bot.pathfinder.goto = async () => {
+        // Lava appears mid-step; physics tick reroutes and calls setGoal(null)
+        lavaAppeared = true;
+        miner._onPhysicsTick();
+        throw new Error('The goal was changed before it could be completed!');
+    };
+
+    const reached = await miner._gotoGoalSafely({ x: 0, y: 15, z: -1 });
+    assert.equal(reached, false);
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+});

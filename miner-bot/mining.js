@@ -213,6 +213,10 @@ class AutonomousMiner {
         /** @type {AbortController | null} */
         this.abortController = null;
 
+        this._depletionTicks = 0;
+        this._depletionTimer = null;
+        this._rerouteCount = 0;
+
         this._onPhysicsTick = this._onPhysicsTick.bind(this);
         this._onChat = this._onChat.bind(this);
         this._onInventoryChange = this._onInventoryChange.bind(this);
@@ -327,11 +331,17 @@ class AutonomousMiner {
             return;
         }
 
-        // 1. Runtime Depletion Check
+        // 1. Runtime Depletion Check (require persistent depletion across ticks to ignore slot-swap transients)
         const depletedItem = this._checkRuntimeDepletion();
         if (depletedItem) {
-            this._triggerDepletionHalt(depletedItem);
-            return;
+            this._depletionTicks += 1;
+            if (this._depletionTicks >= 10) {
+                this._triggerDepletionHalt(depletedItem);
+                return;
+            }
+        } else {
+            this._depletionTicks = 0;
+            this._clearDepletionTimer();
         }
 
         // 2. Continuous Hazard Detection (Lava, Water, Hostile Mobs)
@@ -344,8 +354,16 @@ class AutonomousMiner {
         }
     }
 
+    _clearDepletionTimer() {
+        if (this._depletionTimer) {
+            clearTimeout(this._depletionTimer);
+            this._depletionTimer = null;
+        }
+    }
+
     /**
-     * Immediate inventory slot change listener to catch broken tools or exhausted torches instantly.
+     * Inventory slot change listener with short debounce so mid-equip cursor/slot
+     * swaps do not trigger false runtime depletion halts.
      */
     _onInventoryChange() {
         if (
@@ -356,8 +374,30 @@ class AutonomousMiner {
             return;
         }
         const depletedItem = this._checkRuntimeDepletion();
-        if (depletedItem) {
-            this._triggerDepletionHalt(depletedItem);
+        if (!depletedItem) {
+            this._depletionTicks = 0;
+            this._clearDepletionTimer();
+            return;
+        }
+
+        if (this._depletionTimer) return;
+        this._depletionTimer = setTimeout(() => {
+            this._depletionTimer = null;
+            if (
+                !this.active ||
+                this.state === MinerState.IDLE ||
+                this.state === MinerState.PRE_CHECK ||
+                this.state === MinerState.EMERGENCY_STOP
+            ) {
+                return;
+            }
+            const stillDepleted = this._checkRuntimeDepletion();
+            if (stillDepleted) {
+                this._triggerDepletionHalt(stillDepleted);
+            }
+        }, 400);
+        if (typeof this._depletionTimer.unref === 'function') {
+            this._depletionTimer.unref();
         }
     }
 
@@ -487,6 +527,8 @@ class AutonomousMiner {
      * Immediately stops digging, pathfinding, and movement controls.
      */
     _haltPhysicalActions() {
+        this._depletionTicks = 0;
+        this._clearDepletionTimer();
         try {
             if (typeof this.bot.stopDigging === 'function') {
                 this.bot.stopDigging();
@@ -682,7 +724,10 @@ class AutonomousMiner {
                     nextFootPos.y,
                     nextFootPos.z,
                 );
-                await this._gotoGoalSafely(stepGoal);
+                const reached = await this._gotoGoalSafely(stepGoal);
+                if (!reached) {
+                    continue;
+                }
             }
             this._assertSafeToContinue();
 
@@ -1055,7 +1100,10 @@ class AutonomousMiner {
                     nextFootPos.y,
                     nextFootPos.z,
                 );
-                await this._gotoGoalSafely(stepGoal);
+                const reached = await this._gotoGoalSafely(stepGoal);
+                if (!reached) {
+                    continue;
+                }
             }
             this._assertSafeToContinue();
 
@@ -1495,14 +1543,30 @@ class AutonomousMiner {
 
     /**
      * Wraps pathfinder goto with emergency check awareness.
+     * Returns false if the goal was intentionally cancelled by a hazard reroute.
      * @param {import('mineflayer-pathfinder').goals.Goal} goal
+     * @returns {Promise<boolean>}
      */
     async _gotoGoalSafely(goal) {
         this._assertSafeToContinue();
+        const reroutesBefore = this._rerouteCount;
         if (this.bot.pathfinder && typeof this.bot.pathfinder.goto === 'function') {
-            await this.bot.pathfinder.goto(goal);
+            try {
+                await this.bot.pathfinder.goto(goal);
+            } catch (err) {
+                if (
+                    this._rerouteCount !== reroutesBefore &&
+                    this.active &&
+                    this.state !== MinerState.EMERGENCY_STOP &&
+                    err?.message?.includes('goal was changed')
+                ) {
+                    return false;
+                }
+                throw err;
+            }
         }
         this._assertSafeToContinue();
+        return true;
     }
 
     // ===========================================================================
@@ -2014,6 +2078,7 @@ class AutonomousMiner {
             return false;
         }
 
+        this._rerouteCount += 1;
         this.miningVector = safeDir;
         this.anchorPos = new Vec3(
             currentFootPos.x,
@@ -2074,11 +2139,37 @@ class AutonomousMiner {
     // ===========================================================================
 
     /**
+     * Returns all items currently owned by the bot, including any item held on
+     * the cursor (`selectedItem`) or active hand during slot swaps.
+     */
+    _getInventoryItems() {
+        const items = [...(this.bot.inventory?.items?.() || [])];
+        const seenSlots = new Set(
+            items
+                .filter((item) => item && item.slot !== undefined)
+                .map((item) => item.slot),
+        );
+
+        const extraItems = [
+            this.bot.currentWindow?.selectedItem,
+            this.bot.inventory?.selectedItem,
+            this.bot.heldItem,
+        ];
+        for (const extra of extraItems) {
+            if (!extra || !extra.name) continue;
+            if (extra.slot !== undefined && seenSlots.has(extra.slot)) continue;
+            if (extra.slot !== undefined) seenSlots.add(extra.slot);
+            items.push(extra);
+        }
+        return items;
+    }
+
+    /**
      * Retrieves all tools of a category sorted from highest tier to lowest.
      * @param {'pickaxe' | 'shovel'} category
      */
     _getTools(category) {
-        const items = this.bot.inventory?.items?.() || [];
+        const items = this._getInventoryItems();
         const suffix = `_${category}`;
         const matching = items.filter(
             (item) => item.name && item.name.endsWith(suffix),
@@ -2111,7 +2202,7 @@ class AutonomousMiner {
      * @returns {number}
      */
     _getTorchCount() {
-        const items = this.bot.inventory?.items?.() || [];
+        const items = this._getInventoryItems();
         return items
             .filter((item) => item.name === 'torch')
             .reduce((sum, item) => sum + (item.count || 1), 0);
