@@ -79,7 +79,7 @@ function addTree(world, base, options = {}) {
     }
 }
 
-function createBot({ world, items = [], pickupOnDig = true } = {}) {
+function createBot({ world, items = [], pickupOnDig = true, emptySlots } = {}) {
     const inventory = items.map((item) => ({ ...item }));
     const bot = {
         registry,
@@ -154,6 +154,10 @@ function createBot({ world, items = [], pickupOnDig = true } = {}) {
                 inventory
                     .filter((item) => item.type === type)
                     .reduce((sum, item) => sum + item.count, 0),
+            // Only present when a test describes a limited inventory.
+            ...(emptySlots !== undefined
+                ? { emptySlotCount: () => emptySlots }
+                : {}),
         },
     };
     chopPlugin(bot);
@@ -471,9 +475,14 @@ test('walks to dropped wood that was not picked up', async () => {
     assert.ok(bot.chatMessages.includes('I collected the wood. Looking for the next tree.'));
 });
 
-test('stops when the wood cannot be collected', async () => {
+test('stops when the wood cannot be collected and the inventory is full', async () => {
     addTree(world, vec(0, 64, 0));
-    const bot = createBot({ world, items: [AXE], pickupOnDig: false });
+    const bot = createBot({
+        world,
+        items: [AXE],
+        pickupOnDig: false,
+        emptySlots: 0,
+    });
 
     await bot.chop.start();
 
@@ -482,6 +491,101 @@ test('stops when the wood cannot be collected', async () => {
         'I chopped down one tree, but could not collect all the wood. Check inventory space and access to the drops.',
     );
     assert.equal(bot.chop.active, false);
+});
+
+test('keeps chopping when some wood is left behind but the inventory has room', async () => {
+    addTree(world, vec(0, 64, 0));
+    addTree(world, vec(5, 64, 3), { height: 4, log: 'birch_log' });
+    // No free slot, but a partial oak stack and a partial birch stack can still grow.
+    const bot = createBot({
+        world,
+        items: [
+            AXE,
+            { name: 'oak_log', type: 101, count: 10 },
+            { name: 'birch_log', type: 104, count: 10 },
+        ],
+        pickupOnDig: false,
+        emptySlots: 0,
+    });
+
+    await bot.chop.start();
+
+    assert.equal(
+        bot.chatMessages.filter(
+            (m) => m === 'I found a tree. Going to it.',
+        ).length,
+        2,
+    );
+    assert.ok(
+        !bot.chatMessages.includes(
+            'I chopped down one tree, but could not collect all the wood. Check inventory space and access to the drops.',
+        ),
+    );
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I cannot find a suitable tree within 10 blocks.',
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('does not chase dropped logs that rest high above the tree base', async () => {
+    addTree(world, vec(0, 64, 0), { height: 4 });
+    const bot = createBot({ world, items: [AXE], pickupOnDig: false });
+    bot.entities = [
+        {
+            id: 9,
+            position: vec(0, 68, 0),
+            getDroppedItem: () => ({ name: 'oak_log' }),
+        },
+    ];
+
+    await bot.chop.start();
+
+    assert.ok(!bot.gotoGoals.some((goal) => goal instanceof GoalFollow));
+    assert.ok(
+        bot.chatMessages.includes(
+            'I could not collect all the logs of this tree. Looking for the next tree.',
+        ),
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('counts wood per tree correctly when a high drop is skipped', async () => {
+    addTree(world, vec(0, 64, 0), { height: 3 });
+    addTree(world, vec(5, 64, 3), { height: 4, log: 'birch_log' });
+    const bot = createBot({ world, items: [AXE], pickupOnDig: false });
+    const highOakDrop = {
+        id: 1,
+        position: vec(0, 68, 0),
+        getDroppedItem: () => ({ name: 'oak_log' }),
+    };
+    const birchDrop = {
+        id: 2,
+        position: vec(5, 64, 3),
+        getDroppedItem: () => ({ name: 'birch_log' }),
+    };
+    bot.entities = [highOakDrop, birchDrop];
+    bot.onGoto = (goal) => {
+        if (goal instanceof GoalFollow && goal.entity === birchDrop) {
+            bot.addItem('birch_log', 4);
+            bot.entities = [highOakDrop];
+        }
+    };
+
+    await bot.chop.start();
+
+    assert.equal(bot.inventory.count(101), 0);
+    assert.equal(bot.inventory.count(104), 4);
+    const messages = bot.chatMessages;
+    assert.ok(
+        messages.indexOf(
+            'I could not collect all the logs of this tree. Looking for the next tree.',
+        ) <
+            messages.indexOf(
+                'I collected the wood. Looking for the next tree.',
+            ),
+    );
+    assert.equal(messages.at(-1), 'I cannot find a suitable tree within 10 blocks.');
 });
 
 test('stop interrupts the walk to the tree', async () => {
@@ -508,7 +612,10 @@ test('stop interrupts the walk to the tree', async () => {
     ]);
 });
 
-test('reports a failure when the tree cannot be reached', async (t) => {
+const SKIP_MESSAGE =
+    'I could not finish chopping the tree. It may be unreachable or require dirt or cobblestone to climb. Skipping it.';
+
+test('skips a tree that cannot be reached and finishes when no other tree is left', async (t) => {
     t.mock.method(console, 'error', () => {});
     addTree(world, vec(0, 64, 0));
     const bot = createBot({ world, items: [AXE] });
@@ -518,15 +625,18 @@ test('reports a failure when the tree cannot be reached', async (t) => {
 
     await bot.chop.start();
 
-    assert.equal(
-        bot.chatMessages.at(-1),
-        'I could not finish chopping the tree. It may be unreachable or require dirt or cobblestone to climb.',
-    );
+    assert.deepEqual(bot.chatMessages, [
+        'I found a tree. Going to it.',
+        SKIP_MESSAGE,
+        'I cannot find another reachable tree within 10 blocks.',
+    ]);
+    // The unreachable tree is tried exactly once, never re-selected.
+    assert.equal(bot.gotoGoals.length, 1);
     assert.equal(bot.chop.active, false);
     assert.equal(bot.pathfinder.movements, 'previous movements');
 });
 
-test('reports a failure when an upper log cannot be reached', async (t) => {
+test('skips a tree whose upper log cannot be reached and does not pick it again', async (t) => {
     t.mock.method(console, 'error', () => {});
     addTree(world, vec(0, 64, 0), { height: 6 });
     const bot = createBot({ world, items: [AXE] });
@@ -540,6 +650,121 @@ test('reports a failure when an upper log cannot be reached', async (t) => {
         [0, 66, 0],
         [0, 67, 0],
     ]);
-    assert.match(bot.chatMessages.at(-1), /^I could not finish chopping the tree/);
+    assert.ok(bot.chatMessages.includes(SKIP_MESSAGE));
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I cannot find another reachable tree within 10 blocks.',
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('skips an unreachable tree and chops the next reachable one', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0), { height: 3 });
+    addTree(world, vec(5, 64, 3), { height: 4, log: 'birch_log' });
+    const bot = createBot({ world, items: [AXE] });
+    bot.onGoto = async (goal) => {
+        if (goal.x === 0 && goal.z === 0) {
+            throw new Error('No path to the goal!');
+        }
+    };
+
+    await bot.chop.start();
+
+    assert.equal(bot.inventory.count(101), 0);
+    assert.equal(bot.inventory.count(104), 4);
+    assert.deepEqual(bot.dug[0], [5, 64, 3]);
+    assert.equal(
+        bot.chatMessages.filter((m) => m === SKIP_MESSAGE).length,
+        1,
+    );
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I cannot find another reachable tree within 10 blocks.',
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('terminates when every tree in range is unreachable, trying each only once', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0));
+    addTree(world, vec(4, 64, 3));
+    addTree(world, vec(-4, 64, 6), { log: 'birch_log' });
+    const bot = createBot({ world, items: [AXE] });
+    bot.onGoto = async () => {
+        throw new Error('No path to the goal!');
+    };
+
+    await bot.chop.start();
+
+    assert.equal(bot.gotoGoals.length, 3);
+    assert.equal(
+        bot.chatMessages.filter((m) => m === SKIP_MESSAGE).length,
+        3,
+    );
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I cannot find another reachable tree within 10 blocks.',
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('skipped trees are forgotten on every new chop command', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0), { height: 3 });
+    const bot = createBot({ world, items: [AXE] });
+    bot.onGoto = async () => {
+        throw new Error('No path to the goal!');
+    };
+
+    await bot.chop.start();
+    assert.deepEqual(bot.dug, []);
+
+    // Same tree, reachable now: a fresh start() must try it again.
+    bot.onGoto = undefined;
+    await bot.chop.start();
+
+    assert.deepEqual(bot.dug, [
+        [0, 64, 0],
+        [0, 65, 0],
+        [0, 66, 0],
+    ]);
+    assert.equal(bot.inventory.count(101), 3);
+});
+
+test('a tree that is still standing after chopping is skipped instead of looping forever', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0), { height: 3 });
+    const bot = createBot({ world, items: [AXE] });
+    // The server silently refuses to break the logs: they stay in the world.
+    bot.dig = async () => {};
+
+    await bot.chop.start();
+
+    assert.equal(bot.gotoGoals.length, 1);
+    assert.ok(bot.chatMessages.includes(SKIP_MESSAGE));
+    assert.equal(
+        bot.chatMessages.at(-1),
+        'I cannot find another reachable tree within 10 blocks.',
+    );
+    assert.equal(bot.chop.active, false);
+});
+
+test('stop during a failing walk does not skip or report anything extra', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    addTree(world, vec(0, 64, 0));
+    const bot = createBot({ world, items: [AXE] });
+    const arrival = deferred();
+    bot.onGoto = () => arrival.promise;
+
+    const task = bot.chop.start();
+    bot.chop.stop();
+    arrival.reject(new Error('The goal was changed before it could be completed!'));
+    await task;
+
+    assert.deepEqual(bot.chatMessages, [
+        'I found a tree. Going to it.',
+        'Stopped chopping.',
+    ]);
     assert.equal(bot.chop.active, false);
 });
