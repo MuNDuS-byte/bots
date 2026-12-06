@@ -7,6 +7,7 @@
     "start:lumberjack": "node lumberjack-bot/index.js",
     "start:miner": "node miner-bot/index.js",
     "start:terrain": "node terrain-bot/index.js",
+    "start:farmer": "node farmer-bot/index.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
