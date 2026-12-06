@@ -174,6 +174,7 @@ function createBaseBot(connection, options = {}) {
         isBotCommand = () => false,
         onCommand = null,
         keepItem = () => false,
+        allowDropFood = () => false,
     } = options;
 
     const fullConnection = { ...DEFAULT_CONNECTION, ...connection };
@@ -470,20 +471,52 @@ function createBaseBot(connection, options = {}) {
     }
 
     async function give(request) {
-        const items = bot.inventory.slots
-            .slice(1)
-            .filter(
-                (item) =>
-                    item &&
-                    !item.name.endsWith('_axe') &&
-                    !item.name.endsWith('_bed') &&
-                    !bot.registry.foodsByName[item.name] &&
-                    !keepItem(item, bot),
-            );
+        const context = {};
+        const actions = [];
 
-        for (const item of items) {
+        for (const item of bot.inventory.slots.slice(1)) {
+            if (!item) continue;
+            if (item.name.endsWith('_axe') || item.name.endsWith('_bed')) {
+                continue;
+            }
+            if (
+                bot.registry.foodsByName[item.name] &&
+                !allowDropFood(item, bot)
+            ) {
+                continue;
+            }
+
+            const decision = keepItem(item, bot, context);
+            if (decision === true) continue;
+            if (
+                decision &&
+                typeof decision === 'object' &&
+                Number.isInteger(decision.keep)
+            ) {
+                if (decision.keep >= item.count) continue;
+                if (decision.keep > 0) {
+                    actions.push({
+                        partial: true,
+                        item,
+                        tossCount: item.count - decision.keep,
+                    });
+                    continue;
+                }
+            }
+            actions.push({ partial: false, item });
+        }
+
+        for (const action of actions) {
             if (request !== giveRequest) return;
-            await bot.tossStack(item);
+            if (action.partial && typeof bot.toss === 'function') {
+                await bot.toss(
+                    action.item.type,
+                    action.item.metadata ?? null,
+                    action.tossCount,
+                );
+            } else if (!action.partial) {
+                await bot.tossStack(action.item);
+            }
         }
     }
 
