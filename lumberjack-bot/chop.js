@@ -3,6 +3,56 @@ const {
     goals: { GoalNear, GoalFollow },
 } = require('mineflayer-pathfinder');
 
+const DEFAULT_RADIUS = 10;
+const MIN_RADIUS = 0;
+const MAX_RADIUS = 300;
+// Dropped logs resting higher than this above the tree base (e.g. stuck on
+// leaves) are not chased: the pathfinder cannot reach them without blocks.
+const MAX_DROP_HEIGHT = 2;
+
+function horizontalDistance(a, b) {
+    return Math.hypot(a.x - b.x, a.z - b.z);
+}
+
+function treeKey(position) {
+    return `${position.x},${position.y},${position.z}`;
+}
+
+function findNearestTree(bot, logs, radius, skippedTrees = new Set()) {
+    const origin = bot.entity.position.floored();
+    const withinCircle = (block) =>
+        !skippedTrees.has(treeKey(block.position)) &&
+        horizontalDistance(origin, block.position) <= radius &&
+        isSmallTree(bot, block);
+
+    if (typeof bot.findBlocks === 'function') {
+        const searchMaxDistance =
+            radius === 0 ? 16 : Math.ceil(radius * Math.SQRT2) + 32;
+        const positions = bot.findBlocks({
+            point: origin,
+            matching: logs,
+            useExtraInfo: withinCircle,
+            maxDistance: searchMaxDistance,
+            count: Infinity,
+        });
+        if (positions.length === 0) return null;
+
+        positions.sort(
+            (a, b) =>
+                horizontalDistance(origin, a) - horizontalDistance(origin, b) ||
+                a.distanceTo(origin) - b.distanceTo(origin),
+        );
+        return bot.blockAt(positions[0]);
+    }
+
+    return bot.findBlock({
+        point: origin,
+        matching: logs,
+        useExtraInfo: withinCircle,
+        maxDistance: radius,
+    });
+}
+
 function isSmallTree(bot, block) {
     const ground = bot.blockAt(block.position.offset(0, -1, 0));
     if (
@@ -58,10 +108,28 @@ module.exports = function chop(bot) {
     let request = 0;
     let previousMovements;
 
-    bot.chop = { active: false, start, stop };
+    bot.chop = { active: false, start, stop, isValidRadius };
 
-    async function start() {
+    function isValidRadius(radius) {
+        return (
+            Number.isInteger(radius) &&
+            radius >= MIN_RADIUS &&
+            radius <= MAX_RADIUS
+        );
+    }
+
+    async function start(radius = DEFAULT_RADIUS) {
+        if (!isValidRadius(radius)) {
+            bot.chat(
+                `Usage: chop [radius] (radius is an integer from ${MIN_RADIUS} to ${MAX_RADIUS}).`,
+            );
+            return;
+        }
+
         const currentRequest = ++request;
+        // Trees that failed during this run. Created per start() call, so it
+        // is empty again on every new "chop" command.
+        const skippedTrees = new Set();
 
         try {
             const logs = Object.values(bot.registry.blocksByName)
@@ -73,15 +141,15 @@ module.exports = function chop(bot) {
                 .map((block) => block.id);
 
             while (currentRequest === request) {
-                const tree = bot.findBlock({
-                    matching: logs,
-                    useExtraInfo: (block) => isSmallTree(bot, block),
-                    maxDistance: 10,
-                });
+                const tree = findNearestTree(bot, logs, radius, skippedTrees);
 
                 if (!tree) {
                     stop(false);
-                    bot.chat('I cannot find a suitable tree within 10 blocks.');
+                    bot.chat(
+                        skippedTrees.size > 0
+                            ? `I cannot find another reachable tree within ${radius} blocks.`
+                            : `I cannot find a suitable tree within ${radius} blocks.`,
+                    );
                     return;
                 }
 
@@ -125,84 +193,109 @@ module.exports = function chop(bot) {
 
                 bot.chat('I found a tree. Going to it.');
 
-                const { x, y, z } = tree.position;
-                const goal = new GoalNear(x, y, z, 1);
-                await bot.pathfinder.goto(goal);
+                try {
+                    const { x, y, z } = tree.position;
+                    const goal = new GoalNear(x, y, z, 1);
+                    await bot.pathfinder.goto(goal);
 
-                if (currentRequest !== request) return;
-                if (!goal.isEnd(bot.entity.position.floored())) {
-                    throw new Error('Tree was not reached');
-                }
-
-                for (const position of trunk) {
                     if (currentRequest !== request) return;
-
-                    let block = bot.blockAt(position);
-                    if (!block || block.name !== tree.name) {
-                        throw new Error('The trunk has changed');
+                    if (!goal.isEnd(bot.entity.position.floored())) {
+                        throw new Error('Tree was not reached');
                     }
 
-                    if (!bot.canDigBlock(block)) {
-                        await bot.pathfinder.goto(
-                            new GoalNear(
-                                position.x,
-                                Math.max(tree.position.y, position.y - 3),
-                                position.z,
-                                1,
-                            ),
-                        );
-
+                    for (const position of trunk) {
                         if (currentRequest !== request) return;
 
-                        block = bot.blockAt(position);
-                        if (
-                            !block ||
-                            block.name !== tree.name ||
-                            !bot.canDigBlock(block)
-                        ) {
-                            throw new Error('An upper log cannot be reached');
+                        let block = bot.blockAt(position);
+                        if (!block || block.name !== tree.name) {
+                            throw new Error('The trunk has changed');
                         }
+
+                        if (!bot.canDigBlock(block)) {
+                            await bot.pathfinder.goto(
+                                new GoalNear(
+                                    position.x,
+                                    Math.max(tree.position.y, position.y - 3),
+                                    position.z,
+                                    1,
+                                ),
+                            );
+
+                            if (currentRequest !== request) return;
+
+                            block = bot.blockAt(position);
+                            if (
+                                !block ||
+                                block.name !== tree.name ||
+                                !bot.canDigBlock(block)
+                            ) {
+                                throw new Error('An upper log cannot be reached');
+                            }
+                        }
+
+                        const axe = bot.inventory
+                            .items()
+                            .find((item) => item.name.endsWith('_axe'));
+                        if (!axe) {
+                            stop(false);
+                            bot.chat('I do not have an axe anymore.');
+                            return;
+                        }
+
+                        await bot.equip(axe, 'hand');
+                        if (currentRequest !== request) return;
+
+                        await bot.lookAt(position.offset(0.5, 0.5, 0.5), true);
+                        if (currentRequest !== request) return;
+
+                        await bot.dig(block, 'ignore');
+                        if (currentRequest !== request) return;
                     }
 
-                    const axe = bot.inventory
-                        .items()
-                        .find((item) => item.name.endsWith('_axe'));
-                    if (!axe) {
-                        stop(false);
-                        bot.chat('I do not have an axe anymore.');
-                        return;
+                    // A tree that is still standing would be picked again
+                    // forever, so treat it as a failure and skip it.
+                    if (bot.blockAt(tree.position)?.name === tree.name) {
+                        throw new Error('The tree was not removed');
                     }
 
-                    await bot.equip(axe, 'hand');
-                    if (currentRequest !== request) return;
+                    bot.chat('The tree is down. Collecting the wood.');
 
-                    await bot.lookAt(position.offset(0.5, 0.5, 0.5), true);
-                    if (currentRequest !== request) return;
-
-                    await bot.dig(block, 'ignore');
-                    if (currentRequest !== request) return;
-                }
-
-                bot.chat('The tree is down. Collecting the wood.');
-
-                const collected = await collectWood(
-                    tree,
-                    woodType,
-                    woodBefore + trunk.length,
-                    currentRequest,
-                );
-
-                if (currentRequest !== request) return;
-
-                if (!collected) {
-                    stop(false);
-                    bot.chat(
-                        'I chopped down one tree, but could not collect all the wood. Check inventory space and access to the drops.',
+                    const collected = await collectWood(
+                        tree,
+                        woodType,
+                        woodBefore + trunk.length,
+                        currentRequest,
                     );
-                    return;
-                }
 
-                bot.chat('I collected the wood. Looking for the next tree.');
+                    if (currentRequest !== request) return;
+
+                    if (!collected) {
+                        if (!hasInventorySpace(woodType)) {
+                            stop(false);
+                            bot.chat(
+                                'I chopped down one tree, but could not collect all the wood. Check inventory space and access to the drops.',
+                            );
+                            return;
+                        }
+
+                        bot.chat(
+                            'I could not collect all the logs of this tree. Looking for the next tree.',
+                        );
+                    } else {
+                        bot.chat(
+                            'I collected the wood. Looking for the next tree.',
+                        );
+                    }
+                } catch (error) {
+                    if (currentRequest !== request) return;
+
+                    skippedTrees.add(treeKey(tree.position));
+                    bot.pathfinder.setGoal(null);
+                    console.error('Could not chop a tree:', error);
+                    bot.chat(
+                        'I could not finish chopping the tree. It may be unreachable or require dirt or cobblestone to climb. Skipping it.',
+                    );
+                }
             }
         } catch (error) {
             if (currentRequest !== request) return;
@@ -213,6 +306,21 @@ module.exports = function chop(bot) {
                 'I could not finish chopping the tree. It may be unreachable or require dirt or cobblestone to climb.',
             );
         }
+    }
+
+    // True when the inventory can still take more logs of this type: either a
+    // free slot or a partially filled stack. If the bot cannot report free
+    // slots, assume there is room.
+    function hasInventorySpace(woodType) {
+        if (typeof bot.inventory.emptySlotCount !== 'function') return true;
+        if (bot.inventory.emptySlotCount() > 0) return true;
+        return bot.inventory
+            .items()
+            .some(
+                (item) =>
+                    item.type === woodType &&
+                    item.count < (item.stackSize ?? 64),
+            );
     }
 
     async function collectWood(tree, woodType, targetCount, currentRequest) {
@@ -227,7 +335,8 @@ module.exports = function chop(bot) {
                 (entity) =>
                     !attempted.has(entity.id) &&
                     entity.getDroppedItem?.()?.name === tree.name &&
-                    entity.position.distanceTo(tree.position) <= 10,
+                    entity.position.distanceTo(tree.position) <= 10 &&
+                    entity.position.y - tree.position.y <= MAX_DROP_HEIGHT,
             );
 
             if (!drop) break;
