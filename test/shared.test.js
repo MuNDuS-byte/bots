@@ -784,3 +784,60 @@ test('prismarine-item 1.21.11 enchanted pickaxe works with prismarine-block anci
         ),
     );
 });
+
+test('patchRegistryMaterials fixes MC 1.21.11 ore digTime for pickaxes and efficiency enchants', () => {
+    delete require.cache[SHARED_PATH];
+    const { patchRegistryMaterials } = require(SHARED_PATH);
+
+    const registry = require('prismarine-registry')('1.21.11');
+    const Item = require('prismarine-item')(registry);
+    const Block = require('prismarine-block')(registry);
+
+    patchRegistryMaterials(registry);
+
+    const ironPick = registry.itemsByName.iron_pickaxe.id;
+    const diamondPick = registry.itemsByName.diamond_pickaxe.id;
+    const effDef = registry.enchantmentsByName.efficiency;
+
+    const enchDiamondPick = new Item(diamondPick, 1);
+    enchDiamondPick.componentMap.set('enchantments', {
+        data: { enchantments: [{ id: effDef.id, level: 4 }] },
+    });
+
+    const ironOre = Block.fromStateId(
+        registry.blocksByName.iron_ore.defaultState,
+        0,
+    );
+    const deepslateDiamond = Block.fromStateId(
+        registry.blocksByName.deepslate_diamond_ore.defaultState,
+        0,
+    );
+
+    const ironPickTime = ironOre.digTime(ironPick, false, false, false, [], {});
+    const diamondPickTime = ironOre.digTime(
+        diamondPick,
+        false,
+        false,
+        false,
+        [],
+        {},
+    );
+    const enchDiamondTime = ironOre.digTime(
+        diamondPick,
+        false,
+        false,
+        false,
+        enchDiamondPick.enchants,
+        {},
+    );
+
+    assert.equal(ironPickTime, 750);
+    assert.equal(diamondPickTime, 600);
+    assert.ok(diamondPickTime < ironPickTime);
+    assert.ok(enchDiamondTime > 0 && enchDiamondTime < diamondPickTime);
+
+    assert.equal(
+        deepslateDiamond.digTime(diamondPick, false, false, false, [], {}),
+        850,
+    );
+});
