@@ -9,12 +9,14 @@ const {
 const Vec3 = require('vec3').Vec3 || require('vec3');
 
 const MIN_RESERVE = 16;
+const NEAR_FARM_SEARCH_DISTANCE = 16;
+const MID_FARM_SEARCH_DISTANCE = 64;
 const FARM_SEARCH_MAX_DISTANCE = 256;
 const DEFAULT_HARVEST_RADIUS = 32;
 const DEFAULT_PLANT_RADIUS = 32;
 const ANIMAL_SEARCH_RADIUS = 32;
 const HOME_CHEST_RADIUS = 16;
-const FARM_IDLE_POLL_MS = 5000;
+const FARM_IDLE_POLL_MS = 2000;
 const UNREACHABLE_COOLDOWN_MS = 60_000;
 const RECENTLY_HANDLED_MS = 3000;
 const BREED_COOLDOWN_MS = 300_000;
@@ -1286,9 +1288,11 @@ function createFarmingPlugin(pluginOptions = {}) {
                 if (!drop) break;
                 attemptedDrops.add(drop.id);
 
-                await navigateTo(new GoalFollow(drop, 0), currentRequest);
+                await navigateTo(new GoalFollow(drop, 1), currentRequest);
                 if (currentRequest !== request) return;
-                await waitTicks(6, currentRequest);
+                if (drop.isValid !== false && bot.entities?.[drop.id]) {
+                    await waitTicks(1, currentRequest);
+                }
             }
         }
 
@@ -1330,8 +1334,17 @@ function createFarmingPlugin(pluginOptions = {}) {
             }
 
             try {
-                await bot.equip(liveSeed, 'hand');
-                if (currentRequest !== request) return false;
+                if (bot.heldItem?.name !== liveSeed.name) {
+                    await bot.equip(liveSeed, 'hand');
+                    if (currentRequest !== request) return false;
+                }
+                if (typeof bot.lookAt === 'function') {
+                    await bot.lookAt(
+                        recheckSoil.position.offset(0.5, 1, 0.5),
+                        true,
+                    );
+                    if (currentRequest !== request) return false;
+                }
                 await bot.placeBlock(recheckSoil, new Vec3(0, 1, 0));
                 if (currentRequest !== request) return false;
                 const planted = bot.blockAt(pos);
@@ -1415,8 +1428,12 @@ function createFarmingPlugin(pluginOptions = {}) {
             }
         }
 
-        function findMatureCrops(centerPos, maxDistance, skippedSet = null) {
-            pruneMaps();
+        function findMatureCropsInRadius(
+            centerPos,
+            radius,
+            countLimit,
+            skippedSet = null,
+        ) {
             const cropIds = Object.values(CROPS)
                 .map((s) => bot.registry?.blocksByName?.[s.blockName]?.id)
                 .filter((id) => id !== undefined);
@@ -1429,8 +1446,8 @@ function createFarmingPlugin(pluginOptions = {}) {
                                   ? cropIds
                                   : (b) => Boolean(b && CROP_BY_BLOCK_NAME[b.name]),
                           point: centerPos,
-                          maxDistance,
-                          count: 256,
+                          maxDistance: radius,
+                          count: countLimit,
                       })
                     : [];
 
@@ -1440,7 +1457,7 @@ function createFarmingPlugin(pluginOptions = {}) {
                     p instanceof Vec3 ? p : new Vec3(p.x, p.y, p.z),
                 )
                 .filter((p) => {
-                    if (p.distanceTo(centerPos) > maxDistance) return false;
+                    if (p.distanceTo(centerPos) > radius) return false;
                     const k = posKey(p);
                     if (skippedSet && skippedSet.has(k)) return false;
                     if (unreachableCrops.has(k) || recentlyHandled.has(k)) {
@@ -1450,6 +1467,34 @@ function createFarmingPlugin(pluginOptions = {}) {
                     return isMatureCrop(b);
                 })
                 .sort((a, b) => a.distanceTo(botPos) - b.distanceTo(botPos));
+        }
+
+        function findMatureCrops(centerPos, maxDistance, skippedSet = null) {
+            pruneMaps();
+            if (maxDistance > NEAR_FARM_SEARCH_DISTANCE) {
+                const near = findMatureCropsInRadius(
+                    centerPos,
+                    NEAR_FARM_SEARCH_DISTANCE,
+                    64,
+                    skippedSet,
+                );
+                if (near.length > 0) return near;
+            }
+            if (maxDistance > MID_FARM_SEARCH_DISTANCE) {
+                const mid = findMatureCropsInRadius(
+                    centerPos,
+                    MID_FARM_SEARCH_DISTANCE,
+                    128,
+                    skippedSet,
+                );
+                if (mid.length > 0) return mid;
+            }
+            return findMatureCropsInRadius(
+                centerPos,
+                maxDistance,
+                256,
+                skippedSet,
+            );
         }
 
         async function finishTaskCleanly() {
@@ -1569,18 +1614,30 @@ function createFarmingPlugin(pluginOptions = {}) {
                         continue;
                     }
 
-                    await waitTicks(8, currentRequest);
+                    let replanted = false;
+                    if (findInventoryItemByName(spec.seedItem)) {
+                        replanted = await replantIfPossible(
+                            pos,
+                            spec,
+                            currentRequest,
+                        );
+                        if (currentRequest !== request) return;
+                    }
+
+                    await waitTicks(2, currentRequest);
                     if (currentRequest !== request) return;
 
                     await collectNearbyDrops(pos, currentRequest);
                     if (currentRequest !== request) return;
 
-                    const replanted = await replantIfPossible(
-                        pos,
-                        spec,
-                        currentRequest,
-                    );
-                    if (currentRequest !== request) return;
+                    if (!replanted) {
+                        replanted = await replantIfPossible(
+                            pos,
+                            spec,
+                            currentRequest,
+                        );
+                        if (currentRequest !== request) return;
+                    }
 
                     recentlyHandled.set(k, Date.now());
 
