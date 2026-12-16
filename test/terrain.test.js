@@ -64,12 +64,61 @@ test('dig forward restarts the dig task and refuses while sleeping', () => {
     say(bot, 'dig forward');
     assert.deepEqual(bot.digForward.stop.mock.calls[0].arguments, [false]);
     assert.equal(bot.digForward.start.mock.callCount(), 1);
+    assert.deepEqual(bot.digForward.start.mock.calls[0].arguments, []);
     assert.equal(bot.pathfinder.goals.at(-1).goal, null);
 
     bot.isSleeping = true;
     say(bot, 'dig forward');
     assert.deepEqual(bot.chatMessages, ['I cannot dig while sleeping.']);
     assert.equal(bot.digForward.start.mock.callCount(), 1);
+});
+
+test('dig forward parses custom height, width, and distance and rejects invalid arguments without interrupting active digging', () => {
+    const bot = loadTerrainBot();
+    say(bot, '  DIG   FORWARD   2   3   15  ');
+    assert.equal(bot.digForward.start.mock.callCount(), 1);
+    assert.deepEqual(bot.digForward.start.mock.calls[0].arguments, [2, 3, 15]);
+
+    say(bot, 'dig forward 6 7 1');
+    assert.equal(bot.digForward.start.mock.callCount(), 2);
+    assert.deepEqual(bot.digForward.start.mock.calls[1].arguments, [6, 7, 1]);
+
+    // Invalid arguments must not start a new task or stop an active one.
+    bot.digForward.active = true;
+    const stopCallsBefore = bot.digForward.stop.mock.callCount();
+    const invalid = [
+        'dig forward 3',
+        'dig forward 3 10',
+        'dig forward 3 3 10 5',
+        'dig forward 0 3 5',
+        'dig forward 7 3 5',
+        'dig forward 3 0 5',
+        'dig forward 3 8 5',
+        'dig forward 3 3 0',
+        'dig forward -2 3 5',
+        'dig forward 2.5 3 5',
+        'dig forward two three ten',
+    ];
+    for (const cmd of invalid) {
+        say(bot, cmd);
+    }
+
+    assert.equal(bot.digForward.start.mock.callCount(), 2);
+    assert.equal(bot.digForward.stop.mock.callCount(), stopCallsBefore);
+    assert.equal(bot.chatMessages.length, invalid.length);
+    assert.ok(
+        bot.chatMessages.every(
+            (m) =>
+                m ===
+                'Usage: dig forward [<height> <width> <distance>] (positive integers, height 1-6, width 1-7).',
+        ),
+    );
+
+    bot.chatMessages.length = 0;
+    bot.isSleeping = true;
+    say(bot, 'dig forward 2 3 5');
+    assert.deepEqual(bot.chatMessages, ['I cannot dig while sleeping.']);
+    assert.equal(bot.digForward.start.mock.callCount(), 2);
 });
 
 test('stop dig forward and any other shared command stop digging', () => {
@@ -140,6 +189,7 @@ test('other commands are refused while clearing, except stop clear and help', ()
         'cart',
         'portal',
         'dig forward',
+        'dig forward 2 3 5',
         'stop dig forward',
         'clear 0 64 0 1 64 1',
     ];

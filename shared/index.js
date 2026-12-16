@@ -68,6 +68,19 @@ function installPrismarineItemEnchantsPatch() {
 
 installPrismarineItemEnchantsPatch();
 
+function patchRegistryMaterials(registry) {
+    if (!registry || !registry.materials) return;
+
+    const pickaxeMultipliers = registry.materials['mineable/pickaxe'];
+    if (!pickaxeMultipliers) return;
+
+    for (const key of Object.keys(registry.materials)) {
+        if (key.startsWith('incorrect_for_')) {
+            registry.materials[key] = { ...pickaxeMultipliers };
+        }
+    }
+}
+
 const mineflayer = require('mineflayer');
 const { pathfinder, goals } = require('mineflayer-pathfinder');
 const Vec3 = require('vec3').Vec3 || require('vec3');
@@ -180,6 +193,7 @@ function createBaseBot(connection, options = {}) {
     const fullConnection = { ...DEFAULT_CONNECTION, ...connection };
     const bot = mineflayer.createBot(fullConnection);
     bot.loadPlugin((b) => {
+        patchRegistryMaterials(b.registry);
         if (typeof b.digTime !== 'function') return;
         b.digTime = (block) => {
             let type = null;
@@ -1001,5 +1015,6 @@ module.exports = {
     SHARED_COMMANDS,
     isSharedCommand,
     normalizeEnchants,
+    patchRegistryMaterials,
     createBaseBot,
 };
