@@ -2,9 +2,9 @@
 
 Includes all [shared commands](../shared/commands.md) (`come`, `follow`, `stop follow`, `sleep`, `give`, `boat`, `cart`, `portal`, `inventory`, `help`).
 
-## dig forward
+## dig forward [<height> <width> <distance>]
 
-The bot endlessly digs a four-block-high tunnel straight ahead. It stops with a message if there is nothing to break within 10 blocks, if there is water, lava or a hostile mob, or if there is stone ahead and it has no pickaxe.
+Without arguments, the bot endlessly digs a four-block-high, one-block-wide tunnel straight ahead. When `<height>` (`1–6`), `<width>` (`1–7`), and `<distance>` (`>= 1`) are provided as positive integers, the bot digs a tunnel of that height and width (centered perpendicular to its facing direction) for up to `<distance>` blocks forward and stops once the target distance is reached. Note that `height = 1` requires clear head space above the block for the bot to step forward. In both modes, it stops with a message if there is nothing to break within 10 blocks (or within the remaining distance), if there is water, lava or a hostile mob, or if there is stone ahead and it has no pickaxe.
 
 ## stop dig forward
 

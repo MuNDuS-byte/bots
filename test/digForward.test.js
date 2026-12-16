@@ -399,3 +399,205 @@ test('GoalBlock targets are whole block coordinates', async () => {
     assert.ok(goal instanceof GoalBlock);
     assert.ok([goal.x, goal.y, goal.z].every(Number.isInteger));
 });
+
+test('digs custom height, width, and distance without touching blocks outside exact bounds', async () => {
+    // Facing north (-z), right is +x. Solid 7-wide x 6-high x 5-deep block volume ahead.
+    for (let z = -1; z >= -5; z--) {
+        for (let x = -3; x <= 3; x++) {
+            for (let y = 64; y < 70; y++) {
+                world.set(vec(x, y, z), 'dirt');
+            }
+        }
+    }
+
+    const bot = createBot({ world });
+    await bot.digForward.start(2, 3, 3);
+
+    // width=3 -> lat offsets [0, 1, -1] along +x; height=2 -> y=64..65; distance=3 -> z=-1..-3
+    assert.equal(bot.dug.length, 18);
+    for (let z = -1; z >= -3; z--) {
+        for (let x = -1; x <= 1; x++) {
+            for (let y = 64; y <= 65; y++) {
+                assert.equal(world.blockAt(vec(x, y, z)).name, 'air');
+            }
+            // Above height remains untouched
+            assert.equal(world.blockAt(vec(x, 66, z)).name, 'dirt');
+        }
+        // Outside width (x = -2 and x = 2) remains untouched
+        assert.equal(world.blockAt(vec(-2, 64, z)).name, 'dirt');
+        assert.equal(world.blockAt(vec(2, 64, z)).name, 'dirt');
+    }
+    // Beyond distance (z = -4) remains untouched
+    assert.equal(world.blockAt(vec(0, 64, -4)).name, 'dirt');
+    assert.equal(bot.digForward.active, false);
+    assert.equal(bot.pathfinder.movements, 'previous movements');
+    assert.deepEqual(bot.chatMessages, ['Finished digging forward (3 blocks).']);
+});
+
+test('orients tunnel width perpendicular to all four cardinal facing directions', async () => {
+    const cases = [
+        // [label, yaw, forwardVec, rightVec]
+        ['north', 0, [0, -1], [1, 0]],
+        ['south', Math.PI, [0, 1], [-1, 0]],
+        ['west', Math.PI / 2, [-1, 0], [0, -1]],
+        ['east', -Math.PI / 2, [1, 0], [0, 1]],
+    ];
+
+    for (const [label, yaw, [fx, fz], [rx, rz]] of cases) {
+        const dirWorld = createWorld();
+        // Place solid blocks around the tunnel and just outside width=3 (lat=-2..+2) and distance=2 (step=1..3)
+        for (let step = 1; step <= 3; step++) {
+            for (let lat = -2; lat <= 2; lat++) {
+                for (let y = 64; y <= 66; y++) {
+                    dirWorld.set(
+                        vec(fx * step + rx * lat, y, fz * step + rz * lat),
+                        'dirt',
+                    );
+                }
+            }
+        }
+
+        const bot = createBot({ world: dirWorld, yaw });
+        await bot.digForward.start(2, 3, 2);
+
+        assert.equal(bot.dug.length, 12, `${label}: expected 2*3*2 dug blocks`);
+        for (let step = 1; step <= 2; step++) {
+            for (const lat of [-1, 0, 1]) {
+                assert.equal(
+                    dirWorld.blockAt(vec(fx * step + rx * lat, 64, fz * step + rz * lat)).name,
+                    'air',
+                    `${label}: expected inside block dug`,
+                );
+                assert.equal(
+                    dirWorld.blockAt(vec(fx * step + rx * lat, 66, fz * step + rz * lat)).name,
+                    'dirt',
+                    `${label}: expected block above height untouched`,
+                );
+            }
+            for (const outLat of [-2, 2]) {
+                assert.equal(
+                    dirWorld.blockAt(vec(fx * step + rx * outLat, 64, fz * step + rz * outLat)).name,
+                    'dirt',
+                    `${label}: expected block outside width untouched`,
+                );
+            }
+        }
+        assert.equal(
+            dirWorld.blockAt(vec(fx * 3, 64, fz * 3)).name,
+            'dirt',
+            `${label}: expected block beyond distance untouched`,
+        );
+    }
+});
+
+test('supports boundary dimensions (height 1/6, width 1/7, distance 1 and > SEARCH_DISTANCE)', async () => {
+    // Max height=6, max width=7, distance=1 (singular '1 block')
+    for (let z = -1; z >= -2; z--) {
+        for (let x = -4; x <= 4; x++) {
+            for (let y = 64; y < 70; y++) {
+                world.set(vec(x, y, z), 'dirt');
+            }
+        }
+    }
+    const botMax = createBot({ world });
+    await botMax.digForward.start(6, 7, 1);
+    assert.equal(botMax.dug.length, 42);
+    assert.equal(world.blockAt(vec(-3, 69, -1)).name, 'air');
+    assert.equal(world.blockAt(vec(3, 69, -1)).name, 'air');
+    assert.equal(world.blockAt(vec(-4, 64, -1)).name, 'dirt');
+    assert.equal(world.blockAt(vec(4, 64, -1)).name, 'dirt');
+    assert.equal(world.blockAt(vec(0, 64, -2)).name, 'dirt');
+    assert.deepEqual(botMax.chatMessages, [
+        'Finished digging forward (1 block).',
+    ]);
+
+    // Height=1, width=2, distance=12 (> SEARCH_DISTANCE=10)
+    const longWorld = createWorld();
+    for (let z = -1; z >= -15; z--) {
+        longWorld.set(vec(0, 64, z), 'dirt');
+        longWorld.set(vec(1, 64, z), 'dirt');
+        longWorld.set(vec(2, 64, z), 'dirt');
+    }
+    const botLong = createBot({ world: longWorld });
+    await botLong.digForward.start(1, 2, 12);
+    assert.equal(botLong.dug.length, 24);
+    assert.equal(longWorld.blockAt(vec(1, 64, -12)).name, 'air');
+    assert.equal(longWorld.blockAt(vec(2, 64, -12)).name, 'dirt');
+    assert.equal(longWorld.blockAt(vec(0, 64, -13)).name, 'dirt');
+    assert.deepEqual(botLong.chatMessages, [
+        'Finished digging forward (12 blocks).',
+    ]);
+});
+
+test('handles air gaps, unbreakable side blocks, and unreachable corner side-steps safely', async () => {
+    // 1. Small air gap within maxDistance finishes cleanly without touching blocks past maxDistance
+    world.set(vec(0, 64, -3), 'dirt');
+    world.set(vec(0, 64, -6), 'dirt');
+    const botGap = createBot({ world });
+    await botGap.digForward.start(2, 3, 5);
+    assert.deepEqual(botGap.dug, [[0, 64, -3]]);
+    assert.equal(world.blockAt(vec(0, 64, -6)).name, 'dirt');
+    assert.deepEqual(botGap.chatMessages, ['Finished digging forward (5 blocks).']);
+
+    // 2. Air gap larger than SEARCH_DISTANCE=10 inside maxDistance=15 reports no blocks instead of false finish
+    const bigGapWorld = createWorld();
+    bigGapWorld.set(vec(0, 64, -1), 'dirt');
+    bigGapWorld.set(vec(0, 64, -14), 'dirt');
+    const botBigGap = createBot({ world: bigGapWorld });
+    await botBigGap.digForward.start(2, 1, 15);
+    assert.deepEqual(botBigGap.dug, [[0, 64, -1]]);
+    assert.deepEqual(botBigGap.chatMessages, [NO_BLOCKS]);
+
+    // 3. Unbreakable side bedrock is skipped while tunnel continues forward
+    const obstacleWorld = createWorld();
+    obstacleWorld.set(vec(0, 64, -1), 'dirt');
+    obstacleWorld.set(vec(1, 64, -1), 'bedrock');
+    obstacleWorld.set(vec(-1, 64, -1), 'dirt');
+    obstacleWorld.set(vec(0, 64, -2), 'dirt');
+    const botObs = createBot({ world: obstacleWorld });
+    await botObs.digForward.start(2, 3, 2);
+    assert.equal(obstacleWorld.blockAt(vec(1, 64, -1)).name, 'bedrock');
+    assert.equal(obstacleWorld.blockAt(vec(-1, 64, -1)).name, 'air');
+    assert.equal(obstacleWorld.blockAt(vec(0, 64, -2)).name, 'air');
+    assert.deepEqual(botObs.chatMessages, ['Finished digging forward (2 blocks).']);
+
+    // 4. Side block initially out of reach triggers a lateral step inside cleared space
+    const wideWorld = createWorld();
+    wideWorld.set(vec(0, 64, -1), 'dirt');
+    wideWorld.set(vec(3, 64, -1), 'dirt');
+    const botReach = createBot({ world: wideWorld });
+    botReach.canDigBlock = (b) =>
+        b.position.offset(0.5, 0.5, 0.5).distanceTo(botReach.entity.position) <= 2.5;
+    await botReach.digForward.start(2, 7, 1);
+    assert.equal(wideWorld.blockAt(vec(0, 64, -1)).name, 'air');
+    assert.equal(wideWorld.blockAt(vec(3, 64, -1)).name, 'air');
+});
+
+test('rejects invalid height, width, or distance passed directly to start()', async () => {
+    world.set(vec(0, 64, -1), 'dirt');
+    const invalidArgs = [
+        [0, 1, 5],
+        [7, 1, 5],
+        [-1, 1, 5],
+        [2.5, 1, 5],
+        [2, 0, 5],
+        [2, 8, 5],
+        [2, -1, 5],
+        [2, 1.5, 5],
+        [2, 3, 0],
+        [2, 3, -3],
+        [2, 3, 3.5],
+        ['2', 3, 5],
+    ];
+
+    for (const [h, w, d] of invalidArgs) {
+        const bot = createBot({ world });
+        await bot.digForward.start(h, w, d);
+        assert.deepEqual(bot.dug, []);
+        assert.equal(bot.digForward.active, false);
+        assert.equal(bot.pathfinder.movements, 'previous movements');
+        assert.deepEqual(bot.chatMessages, [
+            'Usage: dig forward [<height> <width> <distance>] (positive integers, height 1-6, width 1-7).',
+        ]);
+    }
+});
