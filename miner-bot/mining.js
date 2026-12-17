@@ -31,6 +31,12 @@ const DEFAULT_CONFIG = Object.freeze({
     mobDangerRadius: 8, // Hostile entity proximity threshold (blocks)
     dropCollectDelayMs: 350, // Wait time at mined block to collect item drops
     stepDelayMs: 50,
+    gotoTimeoutMs: 30000, // Hard cap for any single pathfinder goto call
+    corridorStepTimeoutMs: 10000, // Shorter cap for 1-block corridor/stair steps
+    gotoStallTimeoutMs: 6000, // Abort goto if position/digging makes no progress
+    digTimeoutMs: 10000, // Safety buffer on top of expected block digTime
+    maxStuckAttempts: 3, // Consecutive no-progress attempts before reroute/halt
+    maxReroutesPerStep: 4, // Consecutive reroutes allowed without advancing
     autoChat: false, // In the main bot, chat commands are routed centrally by index.js
     valuableOres: [
         'coal_ore',
@@ -216,6 +222,9 @@ class AutonomousMiner {
         this._depletionTicks = 0;
         this._depletionTimer = null;
         this._rerouteCount = 0;
+
+        /** @type {Set<string>} */
+        this._unreachableOres = new Set();
 
         this._onPhysicsTick = this._onPhysicsTick.bind(this);
         this._onChat = this._onChat.bind(this);
@@ -440,6 +449,7 @@ class AutonomousMiner {
         this.abortReason = null;
         this.abortController = new AbortController();
         this._elevationAnnounced = false;
+        this._unreachableOres.clear();
         this._transition(MinerState.PRE_CHECK);
 
         // Lock in cardinal mining vector from current bot orientation
@@ -538,11 +548,11 @@ class AutonomousMiner {
         }
         try {
             if (this.bot.pathfinder) {
-                if (typeof this.bot.pathfinder.setGoal === 'function') {
-                    this.bot.pathfinder.setGoal(null);
-                }
                 if (typeof this.bot.pathfinder.stop === 'function') {
                     this.bot.pathfinder.stop();
+                }
+                if (typeof this.bot.pathfinder.setGoal === 'function') {
+                    this.bot.pathfinder.setGoal(null);
                 }
             }
         } catch (_) {
@@ -620,18 +630,12 @@ class AutonomousMiner {
     async _handleAdjustElevationState() {
         const targetY = this.config.debrisTargetY;
         let stuckAttempts = 0;
+        let consecutiveReroutes = 0;
 
         while (this.active && this.state === MinerState.ADJUST_ELEVATION) {
             this._assertSafeToContinue();
 
-            const entityPos = this.bot.entity?.position || new Vec3(0, targetY, 0);
-            const currentFootPos = entityPos.floored
-                ? entityPos.floored()
-                : new Vec3(
-                      Math.floor(entityPos.x),
-                      Math.floor(entityPos.y),
-                      Math.floor(entityPos.z),
-                  );
+            const currentFootPos = this._getFlooredPos();
 
             if (currentFootPos.y === targetY) {
                 this._elevationAnnounced = false;
@@ -693,6 +697,14 @@ class AutonomousMiner {
                 }
             }
             if (stepBlockedByFluid) {
+                consecutiveReroutes += 1;
+                if (consecutiveReroutes > this.config.maxReroutesPerStep) {
+                    this._triggerEmergencyStop(
+                        `Unable to reach target elevation Y=${targetY} after repeated reroutes.`,
+                    );
+                    return;
+                }
+                await this._sleep(this.config.stepDelayMs);
                 continue;
             }
 
@@ -703,38 +715,85 @@ class AutonomousMiner {
                 dy,
             );
             if (floorStatus === 'rerouted') {
+                consecutiveReroutes += 1;
+                if (consecutiveReroutes > this.config.maxReroutesPerStep) {
+                    this._triggerEmergencyStop(
+                        `Unable to reach target elevation Y=${targetY} after repeated reroutes.`,
+                    );
+                    return;
+                }
+                await this._sleep(this.config.stepDelayMs);
                 continue;
             }
             if (floorStatus === 'halted') {
                 return;
             }
 
+            const reroutesBeforeExcavate = this._rerouteCount;
             const excavated = await this._excavateStairStep(stepBlocks, dy);
             if (!excavated) {
+                if (this._rerouteCount !== reroutesBeforeExcavate) {
+                    consecutiveReroutes += 1;
+                    if (consecutiveReroutes > this.config.maxReroutesPerStep) {
+                        this._triggerEmergencyStop(
+                            `Unable to reach target elevation Y=${targetY} after repeated reroutes.`,
+                        );
+                        return;
+                    }
+                } else {
+                    stuckAttempts += 1;
+                    if (stuckAttempts >= this.config.maxStuckAttempts) {
+                        this._triggerEmergencyStop(
+                            `Unable to excavate stair step toward Y=${targetY}.`,
+                        );
+                        return;
+                    }
+                }
+                await this._sleep(this.config.stepDelayMs);
                 continue;
             }
             this._assertSafeToContinue();
 
             if (goals && goals.GoalBlock) {
+                const reroutesBeforeGoto = this._rerouteCount;
                 const stepGoal = new goals.GoalBlock(
                     nextFootPos.x,
                     nextFootPos.y,
                     nextFootPos.z,
                 );
-                const reached = await this._gotoGoalSafely(stepGoal);
+                const reached = await this._gotoGoalSafely(stepGoal, {
+                    timeoutMs: this.config.corridorStepTimeoutMs,
+                });
                 if (!reached) {
+                    if (this._rerouteCount !== reroutesBeforeGoto) {
+                        consecutiveReroutes += 1;
+                        if (
+                            consecutiveReroutes > this.config.maxReroutesPerStep
+                        ) {
+                            this._triggerEmergencyStop(
+                                `Unable to reach target elevation Y=${targetY} after repeated reroutes.`,
+                            );
+                            return;
+                        }
+                    } else {
+                        stuckAttempts += 1;
+                        if (stuckAttempts >= this.config.maxStuckAttempts) {
+                            this._triggerEmergencyStop(
+                                `Unable to reach target elevation Y=${targetY}.`,
+                            );
+                            return;
+                        }
+                    }
+                    await this._sleep(this.config.stepDelayMs);
                     continue;
                 }
             }
             this._assertSafeToContinue();
 
-            const afterPos = this.bot.entity?.position || currentFootPos;
-            const afterY = afterPos.floored
-                ? afterPos.floored().y
-                : Math.floor(afterPos.y);
+            const afterY = this._getFlooredPos().y;
             if (afterY === currentFootPos.y) {
                 stuckAttempts += 1;
-                if (stuckAttempts >= 3) {
+                if (stuckAttempts >= this.config.maxStuckAttempts) {
                     this._triggerEmergencyStop(
                         `Unable to reach target elevation Y=${targetY}.`,
                     );
@@ -742,6 +801,7 @@ class AutonomousMiner {
                 }
             } else {
                 stuckAttempts = 0;
+                consecutiveReroutes = 0;
             }
 
             this.blocksSinceLastTorch += 1;
@@ -773,16 +833,17 @@ class AutonomousMiner {
             });
         }
 
-        // Filter out ores directly adjacent to lava/water to avoid digging into fluids
+        // Filter out ores adjacent to fluids or already known to be unreachable
         const safeOres = foundPositions.filter(
-            (pos) => !this._hasAdjacentFluid(pos),
+            (pos) =>
+                !this._hasAdjacentFluid(pos) &&
+                !this._unreachableOres.has(this._posKey(pos)),
         );
 
         if (safeOres.length > 0) {
             // Ore Found Flow:
             // a. Cache current tunnel anchor position
-            const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
-            this.anchorPos = entityPos.floored().clone();
+            this.anchorPos = this._getFlooredPos();
             this.oreQueue = safeOres;
             this.cycleMode = 'ORES_FOUND';
             const filterLabel = this.targetOreFilter
@@ -853,7 +914,9 @@ class AutonomousMiner {
             }
 
             // PHASE 1: Navigate adjacent to the ore block
-            if (!this._canDigFromCurrentPos(targetBlock)) {
+            const wasInReach = this._canDigFromCurrentPos(targetBlock);
+            let approached = wasInReach;
+            if (!wasInReach) {
                 if (goals && typeof goals.GoalGetToBlock === 'function') {
                     try {
                         const adjacentGoal = new goals.GoalGetToBlock(
@@ -861,18 +924,39 @@ class AutonomousMiner {
                             targetOrePos.y,
                             targetOrePos.z,
                         );
-                        await this._gotoGoalSafely(adjacentGoal);
-                    } catch (_) {
-                        this._assertSafeToContinue();
-                        if (goals.GoalNear) {
-                            const nearGoal = new goals.GoalNear(
-                                targetOrePos.x,
-                                targetOrePos.y,
-                                targetOrePos.z,
-                                2,
-                            );
-                            await this._gotoGoalSafely(nearGoal);
+                        approached = await this._gotoGoalSafely(adjacentGoal);
+                    } catch (err) {
+                        if (
+                            !this.active ||
+                            this.state === MinerState.EMERGENCY_STOP
+                        ) {
+                            throw err;
                         }
+                        approached = false;
+                    }
+                }
+                if (
+                    !approached &&
+                    goals &&
+                    typeof goals.GoalNear === 'function'
+                ) {
+                    this._assertSafeToContinue();
+                    try {
+                        const nearGoal = new goals.GoalNear(
+                            targetOrePos.x,
+                            targetOrePos.y,
+                            targetOrePos.z,
+                            2,
+                        );
+                        approached = await this._gotoGoalSafely(nearGoal);
+                    } catch (err) {
+                        if (
+                            !this.active ||
+                            this.state === MinerState.EMERGENCY_STOP
+                        ) {
+                            throw err;
+                        }
+                        approached = false;
                     }
                 }
             }
@@ -903,15 +987,27 @@ class AutonomousMiner {
                     return;
                 }
 
+                const canDig =
+                    typeof this.bot.canDigBlock === 'function'
+                        ? this.bot.canDigBlock(blockToMine)
+                        : true;
+                if (
+                    !canDig ||
+                    (!approached && !this._canDigFromCurrentPos(blockToMine))
+                ) {
+                    this._unreachableOres.add(this._posKey(targetOrePos));
+                    continue;
+                }
+
                 await this._equipBestToolForBlock(blockToMine);
                 this._assertSafeToContinue();
 
-                const canDig = typeof this.bot.canDigBlock === 'function'
-                    ? this.bot.canDigBlock(blockToMine)
-                    : true;
-                if (canDig && typeof this.bot.dig === 'function') {
-                    await this.bot.dig(blockToMine, true);
-                    this._assertSafeToContinue();
+                if (typeof this.bot.dig === 'function') {
+                    const dug = await this._digBlockSafely(blockToMine);
+                    if (!dug) {
+                        this._unreachableOres.add(this._posKey(targetOrePos));
+                        continue;
+                    }
                 }
             }
 
@@ -926,7 +1022,9 @@ class AutonomousMiner {
                         collectPos.z,
                     );
                     try {
-                        await this._gotoGoalSafely(collectGoal);
+                        await this._gotoGoalSafely(collectGoal, {
+                            timeoutMs: this.config.corridorStepTimeoutMs,
+                        });
                     } catch (_) {
                         // Ignore if pathfinder cannot reach high ceiling pockets
                     }
@@ -956,8 +1054,7 @@ class AutonomousMiner {
         this._assertSafeToContinue();
 
         if (!this.anchorPos) {
-            const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
-            this.anchorPos = entityPos.floored().clone();
+            this.anchorPos = this._getFlooredPos();
         }
 
         if (!this._isSafeStandPosition(this.anchorPos)) {
@@ -980,8 +1077,9 @@ class AutonomousMiner {
                 this.anchorPos.y,
                 this.anchorPos.z,
             );
+            let reachedAnchor = false;
             try {
-                await this._gotoGoalSafely(anchorGoal);
+                reachedAnchor = await this._gotoGoalSafely(anchorGoal);
             } catch (err) {
                 if (
                     !this.active ||
@@ -989,16 +1087,11 @@ class AutonomousMiner {
                 ) {
                     throw err;
                 }
-                const entityPos =
-                    this.bot.entity?.position || new Vec3(0, 64, 0);
-                const fallbackPos = entityPos.floored
-                    ? entityPos.floored()
-                    : entityPos;
-                this.anchorPos = new Vec3(
-                    fallbackPos.x,
-                    fallbackPos.y,
-                    fallbackPos.z,
-                );
+                reachedAnchor = false;
+            }
+            if (!reachedAnchor) {
+                this._assertSafeToContinue();
+                this.anchorPos = this._getFlooredPos();
                 this.bot.chat(
                     `[Miner] Could not reach old anchor; continuing from (${this.anchorPos.x}, ${this.anchorPos.y}, ${this.anchorPos.z}).`,
                 );
@@ -1027,6 +1120,9 @@ class AutonomousMiner {
      * Excavates a 1x2 corridor forward by `config.corridorLength` blocks along `this.miningVector`.
      */
     async _handleDigCorridorState() {
+        let stuckAttempts = 0;
+        let consecutiveReroutes = 0;
+
         while (
             this.corridorStepsCompleted < this.config.corridorLength &&
             this.active &&
@@ -1034,8 +1130,7 @@ class AutonomousMiner {
         ) {
             this._assertSafeToContinue();
 
-            const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
-            const currentFootPos = entityPos.floored ? entityPos.floored() : entityPos;
+            const currentFootPos = this._getFlooredPos();
             const nextFootPos = new Vec3(
                 currentFootPos.x + this.miningVector.x,
                 currentFootPos.y,
@@ -1057,6 +1152,14 @@ class AutonomousMiner {
                         position: nextFootPos,
                     };
                 if (this._tryAvoidFluid(fluidHazard, 0)) {
+                    consecutiveReroutes += 1;
+                    if (consecutiveReroutes > this.config.maxReroutesPerStep) {
+                        this._triggerEmergencyStop(
+                            'Unable to find a clear corridor path after repeated reroutes.',
+                        );
+                        return;
+                    }
+                    await this._sleep(this.config.stepDelayMs);
                     continue;
                 }
                 this._triggerHazardEmergency(fluidHazard);
@@ -1071,6 +1174,14 @@ class AutonomousMiner {
                 0,
             );
             if (floorStatus === 'rerouted') {
+                consecutiveReroutes += 1;
+                if (consecutiveReroutes > this.config.maxReroutesPerStep) {
+                    this._triggerEmergencyStop(
+                        'Unable to find a clear corridor path after repeated reroutes.',
+                    );
+                    return;
+                }
+                await this._sleep(this.config.stepDelayMs);
                 continue;
             }
             if (floorStatus === 'halted') {
@@ -1078,29 +1189,123 @@ class AutonomousMiner {
             }
 
             // Excavate upper (head) and lower (foot) blocks
+            const reroutesBeforeExcavate = this._rerouteCount;
             const excavated = await this._excavateCorridorSlice(
                 nextFootPos,
                 nextHeadPos,
             );
             if (!excavated) {
+                if (this._rerouteCount !== reroutesBeforeExcavate) {
+                    consecutiveReroutes += 1;
+                    if (consecutiveReroutes > this.config.maxReroutesPerStep) {
+                        this._triggerEmergencyStop(
+                            'Unable to find a clear corridor path after repeated reroutes.',
+                        );
+                        return;
+                    }
+                } else {
+                    stuckAttempts += 1;
+                    if (stuckAttempts >= this.config.maxStuckAttempts) {
+                        const rerouted = this._tryAvoidObstacle(
+                            {
+                                type: 'OBSTACLE',
+                                name: 'blocked_corridor',
+                                position: nextFootPos,
+                            },
+                            0,
+                        );
+                        if (rerouted) {
+                            stuckAttempts = 0;
+                            consecutiveReroutes += 1;
+                            if (
+                                consecutiveReroutes >
+                                this.config.maxReroutesPerStep
+                            ) {
+                                this._triggerEmergencyStop(
+                                    'Unable to advance corridor after repeated reroutes.',
+                                );
+                                return;
+                            }
+                        } else {
+                            this._triggerEmergencyStop(
+                                `Unable to excavate corridor at (${nextFootPos.x}, ${nextFootPos.y}, ${nextFootPos.z}).`,
+                            );
+                            return;
+                        }
+                    }
+                }
+                await this._sleep(this.config.stepDelayMs);
                 continue;
             }
             this._assertSafeToContinue();
 
             // Advance 1 block forward into the cleared 1x2 slice
             if (goals && goals.GoalBlock) {
+                const reroutesBeforeGoto = this._rerouteCount;
                 const stepGoal = new goals.GoalBlock(
                     nextFootPos.x,
                     nextFootPos.y,
                     nextFootPos.z,
                 );
-                const reached = await this._gotoGoalSafely(stepGoal);
-                if (!reached) {
+                const reached = await this._gotoGoalSafely(stepGoal, {
+                    timeoutMs: this.config.corridorStepTimeoutMs,
+                });
+                const afterPos = this._getFlooredPos();
+                const moved =
+                    afterPos.x !== currentFootPos.x ||
+                    afterPos.y !== currentFootPos.y ||
+                    afterPos.z !== currentFootPos.z;
+
+                if (!reached || !moved) {
+                    if (this._rerouteCount !== reroutesBeforeGoto) {
+                        consecutiveReroutes += 1;
+                        if (
+                            consecutiveReroutes > this.config.maxReroutesPerStep
+                        ) {
+                            this._triggerEmergencyStop(
+                                'Unable to find a clear corridor path after repeated reroutes.',
+                            );
+                            return;
+                        }
+                    } else {
+                        stuckAttempts += 1;
+                        if (stuckAttempts >= this.config.maxStuckAttempts) {
+                            const rerouted = this._tryAvoidObstacle(
+                                {
+                                    type: 'OBSTACLE',
+                                    name: 'unreachable_step',
+                                    position: nextFootPos,
+                                },
+                                0,
+                            );
+                            if (rerouted) {
+                                stuckAttempts = 0;
+                                consecutiveReroutes += 1;
+                                if (
+                                    consecutiveReroutes >
+                                    this.config.maxReroutesPerStep
+                                ) {
+                                    this._triggerEmergencyStop(
+                                        'Unable to advance corridor after repeated reroutes.',
+                                    );
+                                    return;
+                                }
+                            } else {
+                                this._triggerEmergencyStop(
+                                    `Unable to move into corridor step (${nextFootPos.x}, ${nextFootPos.y}, ${nextFootPos.z}).`,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    await this._sleep(this.config.stepDelayMs);
                     continue;
                 }
             }
             this._assertSafeToContinue();
 
+            stuckAttempts = 0;
+            consecutiveReroutes = 0;
             this.corridorStepsCompleted += 1;
             this.blocksSinceLastTorch += 1;
 
@@ -1118,6 +1323,9 @@ class AutonomousMiner {
 
         // Completed corridor run
         if (this.active && this.state === MinerState.DIG_CORRIDOR) {
+            if (this.corridorStepsCompleted > 0) {
+                this._unreachableOres.clear();
+            }
             if (
                 this.cycleMode === 'ORES_FOUND' ||
                 this.blocksSinceLastTorch > 0
@@ -1222,21 +1430,31 @@ class AutonomousMiner {
 
                 await this._equipBestToolForBlock(block);
                 if (typeof this.bot.dig === 'function') {
-                    await this.bot.dig(block, true);
+                    const dug = await this._digBlockSafely(block);
+                    if (!dug) {
+                        return false;
+                    }
                 }
-                this._assertSafeToContinue();
                 dugAny = true;
             }
 
             if (!dugAny) {
-                break;
+                return true;
             }
 
             attempts += 1;
             await this._sleep(100);
         }
 
-        return true;
+        return positions.every((pos) => {
+            const block = this.bot.blockAt(pos);
+            return (
+                !block ||
+                block.boundingBox === 'empty' ||
+                block.name === 'torch' ||
+                block.name === 'wall_torch'
+            );
+        });
     }
 
     /**
@@ -1279,7 +1497,7 @@ class AutonomousMiner {
                 footBlock.name !== 'wall_torch';
 
             if (!headNeedsDig && !footNeedsDig) {
-                break;
+                return true;
             }
 
             if (headNeedsDig) {
@@ -1293,9 +1511,11 @@ class AutonomousMiner {
                 }
                 await this._equipBestToolForBlock(headBlock);
                 if (typeof this.bot.dig === 'function') {
-                    await this.bot.dig(headBlock, true);
+                    const dug = await this._digBlockSafely(headBlock);
+                    if (!dug) {
+                        return false;
+                    }
                 }
-                this._assertSafeToContinue();
             }
 
             if (footNeedsDig) {
@@ -1311,9 +1531,11 @@ class AutonomousMiner {
                     }
                     await this._equipBestToolForBlock(refreshedFoot);
                     if (typeof this.bot.dig === 'function') {
-                        await this.bot.dig(refreshedFoot, true);
+                        const dug = await this._digBlockSafely(refreshedFoot);
+                        if (!dug) {
+                            return false;
+                        }
                     }
-                    this._assertSafeToContinue();
                 }
             }
 
@@ -1321,7 +1543,19 @@ class AutonomousMiner {
             await this._sleep(100);
         }
 
-        return true;
+        const remainingHead = this.bot.blockAt(headPos);
+        const remainingFoot = this.bot.blockAt(footPos);
+        const headClear =
+            !remainingHead ||
+            remainingHead.boundingBox === 'empty' ||
+            remainingHead.name === 'torch' ||
+            remainingHead.name === 'wall_torch';
+        const footClear =
+            !remainingFoot ||
+            remainingFoot.boundingBox === 'empty' ||
+            remainingFoot.name === 'torch' ||
+            remainingFoot.name === 'wall_torch';
+        return headClear && footClear;
     }
 
     /**
@@ -1520,6 +1754,7 @@ class AutonomousMiner {
             movements.allowSprinting = false;
             movements.dontCreateFlow = true;
             movements.dontMineUnderFallingBlock = false;
+            movements.scafoldingBlocks = [];
             if (typeof this.bot.pathfinder.setMovements === 'function') {
                 this.bot.pathfinder.setMovements(movements);
             }
@@ -1527,30 +1762,354 @@ class AutonomousMiner {
     }
 
     /**
-     * Wraps pathfinder goto with emergency check awareness.
-     * Returns false if the goal was intentionally cancelled by a hazard reroute.
-     * @param {import('mineflayer-pathfinder').goals.Goal} goal
-     * @returns {Promise<boolean>}
+     * Returns the bot's current floored block coordinates as a fresh Vec3.
+     * @returns {Vec3}
      */
-    async _gotoGoalSafely(goal) {
+    _getFlooredPos() {
+        const entityPos = this.bot.entity?.position || new Vec3(0, 64, 0);
+        if (typeof entityPos.floored === 'function') {
+            const floored = entityPos.floored();
+            return new Vec3(floored.x, floored.y, floored.z);
+        }
+        return new Vec3(
+            Math.floor(entityPos.x),
+            Math.floor(entityPos.y),
+            Math.floor(entityPos.z),
+        );
+    }
+
+    /**
+     * Converts a Vec3 position to a stable integer coordinate key.
+     * @param {Vec3} pos
+     * @returns {string}
+     */
+    _posKey(pos) {
+        const floored = typeof pos?.floored === 'function' ? pos.floored() : pos;
+        return `${Math.floor(floored.x)},${Math.floor(floored.y)},${Math.floor(floored.z)}`;
+    }
+
+    /**
+     * Wraps `bot.dig(block, true)` with a timeout and abort awareness so a missed
+     * blockUpdate (e.g. chunk unload) cannot freeze the FSM indefinitely.
+     * @param {import('prismarine-block').Block} block
+     * @returns {Promise<boolean>} true if digging completed, false if timed out
+     */
+    async _digBlockSafely(block) {
         this._assertSafeToContinue();
-        const reroutesBefore = this._rerouteCount;
-        if (this.bot.pathfinder && typeof this.bot.pathfinder.goto === 'function') {
+        if (!block || typeof this.bot.dig !== 'function') {
+            return true;
+        }
+
+        let expectedMs = 0;
+        if (typeof this.bot.digTime === 'function') {
             try {
-                await this.bot.pathfinder.goto(goal);
-            } catch (err) {
+                const computed = this.bot.digTime(block);
                 if (
-                    this._rerouteCount !== reroutesBefore &&
-                    this.active &&
-                    this.state !== MinerState.EMERGENCY_STOP &&
-                    err?.message?.includes('goal was changed')
+                    typeof computed === 'number' &&
+                    Number.isFinite(computed) &&
+                    computed > 0
                 ) {
-                    return false;
+                    expectedMs = computed;
                 }
-                throw err;
+            } catch (_) {
+                // Fall back to default buffer
             }
         }
+
+        const timeoutMs = expectedMs + this.config.digTimeoutMs;
+        let timedOut = false;
+        let settled = false;
+        let timeoutId = null;
+        const signal = this.abortController?.signal;
+
+        const cancelDig = () => {
+            try {
+                if (typeof this.bot.stopDigging === 'function') {
+                    this.bot.stopDigging();
+                }
+            } catch (_) {
+                // Ignore stopDigging errors
+            }
+        };
+
+        await new Promise((resolve, reject) => {
+            let onAbort = null;
+
+            const cleanup = () => {
+                if (timeoutId) {
+                    clearTimeout(timeoutId);
+                    timeoutId = null;
+                }
+                if (signal && onAbort) {
+                    signal.removeEventListener('abort', onAbort);
+                    onAbort = null;
+                }
+            };
+
+            const finish = (err = null) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                if (err) {
+                    reject(err);
+                } else {
+                    resolve();
+                }
+            };
+
+            onAbort = () => {
+                cancelDig();
+                finish(new Error('Mining operation aborted.'));
+            };
+            if (signal) {
+                if (signal.aborted) {
+                    onAbort();
+                    return;
+                }
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+
+            if (timeoutMs > 0) {
+                timeoutId = setTimeout(() => {
+                    timedOut = true;
+                    cancelDig();
+                    finish();
+                }, timeoutMs);
+                if (typeof timeoutId.unref === 'function') {
+                    timeoutId.unref();
+                }
+            }
+
+            Promise.resolve()
+                .then(() => this.bot.dig(block, true))
+                .then(
+                    () => finish(),
+                    (err) => finish(err),
+                );
+        });
+
         this._assertSafeToContinue();
+        return !timedOut;
+    }
+
+    /**
+     * Wraps pathfinder goto with emergency check, timeout/stall recovery, and
+     * post-completion goal verification (handling pathfinder's silent `path: []`
+     * resolution and stuck locks).
+     * Returns false if navigation was rerouted, stalled, timed out, or did not reach the goal.
+     * @param {import('mineflayer-pathfinder').goals.Goal} goal
+     * @param {{ timeoutMs?: number, stallTimeoutMs?: number }} [options]
+     * @returns {Promise<boolean>}
+     */
+    async _gotoGoalSafely(goal, options = {}) {
+        this._assertSafeToContinue();
+        const reroutesBefore = this._rerouteCount;
+        if (
+            !this.bot.pathfinder ||
+            typeof this.bot.pathfinder.goto !== 'function'
+        ) {
+            return true;
+        }
+
+        const timeoutMs = options.timeoutMs ?? this.config.gotoTimeoutMs;
+        const stallTimeoutMs =
+            options.stallTimeoutMs ?? this.config.gotoStallTimeoutMs;
+
+        let noPathStatus = null;
+        const onPathUpdate = (results) => {
+            if (
+                results &&
+                (results.status === 'noPath' || results.status === 'timeout')
+            ) {
+                noPathStatus = results.status;
+            }
+        };
+        if (typeof this.bot.on === 'function') {
+            this.bot.on('path_update', onPathUpdate);
+        }
+
+        let timedOut = false;
+        let settled = false;
+        let timeoutId = null;
+        let stallIntervalId = null;
+        const signal = this.abortController?.signal;
+
+        const clearPathfinder = () => {
+            try {
+                if (typeof this.bot.pathfinder.setGoal === 'function') {
+                    this.bot.pathfinder.setGoal(null);
+                }
+            } catch (_) {
+                // Ignore pathfinder cleanup errors
+            }
+            if (typeof this.bot.clearControlStates === 'function') {
+                this.bot.clearControlStates();
+            }
+        };
+
+        try {
+            await new Promise((resolve, reject) => {
+                let onAbort = null;
+
+                const cleanup = () => {
+                    if (timeoutId) {
+                        clearTimeout(timeoutId);
+                        timeoutId = null;
+                    }
+                    if (stallIntervalId) {
+                        clearInterval(stallIntervalId);
+                        stallIntervalId = null;
+                    }
+                    if (signal && onAbort) {
+                        signal.removeEventListener('abort', onAbort);
+                        onAbort = null;
+                    }
+                };
+
+                const finish = (err = null) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (err) {
+                        reject(err);
+                    } else {
+                        resolve();
+                    }
+                };
+
+                onAbort = () => {
+                    clearPathfinder();
+                    finish(new Error('Mining operation aborted.'));
+                };
+                if (signal) {
+                    if (signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
+
+                if (timeoutMs > 0) {
+                    timeoutId = setTimeout(() => {
+                        timedOut = true;
+                        clearPathfinder();
+                        finish();
+                    }, timeoutMs);
+                    if (typeof timeoutId.unref === 'function') {
+                        timeoutId.unref();
+                    }
+                }
+
+                if (stallTimeoutMs > 0 && this.bot.entity?.position) {
+                    let lastPos = new Vec3(
+                        this.bot.entity.position.x,
+                        this.bot.entity.position.y,
+                        this.bot.entity.position.z,
+                    );
+                    let lastDigKey = this.bot.targetDigBlock?.position
+                        ? this._posKey(this.bot.targetDigBlock.position)
+                        : null;
+                    let lastProgressAt = Date.now();
+                    const pollMs = Math.min(
+                        500,
+                        Math.max(50, Math.floor(stallTimeoutMs / 4)),
+                    );
+
+                    stallIntervalId = setInterval(() => {
+                        if (
+                            !this.active ||
+                            this.state === MinerState.EMERGENCY_STOP
+                        ) {
+                            clearPathfinder();
+                            finish(new Error('Mining operation aborted.'));
+                            return;
+                        }
+                        const curPos = this.bot.entity?.position;
+                        if (curPos) {
+                            const dx = curPos.x - lastPos.x;
+                            const dy = curPos.y - lastPos.y;
+                            const dz = curPos.z - lastPos.z;
+                            if (dx * dx + dy * dy + dz * dz > 0.0225) {
+                                lastPos = new Vec3(
+                                    curPos.x,
+                                    curPos.y,
+                                    curPos.z,
+                                );
+                                lastProgressAt = Date.now();
+                            }
+                        }
+                        const curDigKey = this.bot.targetDigBlock?.position
+                            ? this._posKey(this.bot.targetDigBlock.position)
+                            : null;
+                        if (curDigKey && curDigKey !== lastDigKey) {
+                            lastDigKey = curDigKey;
+                            lastProgressAt = Date.now();
+                        } else if (!curDigKey) {
+                            lastDigKey = null;
+                        }
+
+                        if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+                            timedOut = true;
+                            clearPathfinder();
+                            finish();
+                        }
+                    }, pollMs);
+                    if (typeof stallIntervalId.unref === 'function') {
+                        stallIntervalId.unref();
+                    }
+                }
+
+                Promise.resolve()
+                    .then(() => this.bot.pathfinder.goto(goal))
+                    .then(
+                        () => finish(),
+                        (err) => finish(err),
+                    );
+            });
+        } catch (err) {
+            if (
+                this._rerouteCount !== reroutesBefore &&
+                this.active &&
+                this.state !== MinerState.EMERGENCY_STOP &&
+                err?.message?.includes('goal was changed')
+            ) {
+                return false;
+            }
+            if (
+                this.active &&
+                this.state !== MinerState.EMERGENCY_STOP &&
+                (err?.name === 'NoPath' ||
+                    err?.name === 'Timeout' ||
+                    err?.name === 'PathStopped')
+            ) {
+                clearPathfinder();
+                return false;
+            }
+            throw err;
+        } finally {
+            if (typeof this.bot.removeListener === 'function') {
+                this.bot.removeListener('path_update', onPathUpdate);
+            }
+        }
+
+        this._assertSafeToContinue();
+
+        if (timedOut || noPathStatus) {
+            clearPathfinder();
+            return false;
+        }
+
+        if (typeof goal?.isEnd === 'function' && this.bot.entity?.position) {
+            const floored = this._getFlooredPos();
+            const atGoal =
+                goal.isEnd(floored) ||
+                goal.isEnd(new Vec3(floored.x, floored.y + 1, floored.z));
+            if (!atGoal) {
+                clearPathfinder();
+                return false;
+            }
+        }
+
         return true;
     }
 
@@ -2067,13 +2626,18 @@ class AutonomousMiner {
 
         this._rerouteCount += 1;
         this.miningVector = safeDir;
-        this.anchorPos = new Vec3(
-            currentFootPos.x,
-            currentFootPos.y,
-            currentFootPos.z,
-        );
-        if (this.bot.pathfinder) {
-            this.bot.pathfinder.setGoal(null);
+        const interruptActiveGoal =
+            this.state !== MinerState.MINING_ORES &&
+            this.state !== MinerState.RETURN_TO_ANCHOR;
+        if (interruptActiveGoal) {
+            this.anchorPos = new Vec3(
+                currentFootPos.x,
+                currentFootPos.y,
+                currentFootPos.z,
+            );
+            if (this.bot.pathfinder) {
+                this.bot.pathfinder.setGoal(null);
+            }
         }
 
         const { x, y, z } = hazard.position;
@@ -2082,7 +2646,9 @@ class AutonomousMiner {
                 ? 'Lava'
                 : hazard.type === 'WATER'
                   ? 'Water'
-                  : `Floor gap (${hazard.name})`;
+                  : hazard.type === 'OBSTACLE'
+                    ? `Blocked path (${hazard.name})`
+                    : `Floor gap (${hazard.name})`;
         this.bot.chat(
             `[Miner] ${label} detected at (${x}, ${y}, ${z}). Rerouting to direction (${safeDir.x}, ${safeDir.z}).`,
         );

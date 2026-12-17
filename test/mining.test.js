@@ -990,3 +990,247 @@ test('lava detection still checks lateral (lat=±1) and deep (dy=-2) blocks unch
     assert.ok(deepLava);
     assert.equal(deepLava.type, 'LAVA');
 });
+
+test('pathfinder movements disable scaffolding blocks to avoid toPlace deadlock', () => {
+    const bot = createTestBot();
+    let appliedMovements = null;
+    bot.pathfinder.setMovements = (m) => {
+        appliedMovements = m;
+    };
+
+    const miner = miningPlugin(bot);
+    miner._configurePathfinderMovements();
+
+    assert.ok(appliedMovements);
+    assert.deepEqual(appliedMovements.scafoldingBlocks, []);
+});
+
+test('_gotoGoalSafely recovers when pathfinder.goto hangs without progress', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+    bot.blockAt = (pos) => ({ position: pos, name: 'stone', boundingBox: 'block' });
+
+    const goalsSet = [];
+    let clearedControls = false;
+    bot.pathfinder.setGoal = (g) => goalsSet.push(g);
+    bot.clearControlStates = () => {
+        clearedControls = true;
+    };
+    // Simulate a permanently hung pathfinder.goto() promise
+    bot.pathfinder.goto = () => new Promise(() => {});
+
+    const miner = miningPlugin(bot, {
+        gotoTimeoutMs: 500,
+        gotoStallTimeoutMs: 60,
+    });
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+
+    const reached = await miner._gotoGoalSafely({
+        x: 0,
+        y: 40,
+        z: -1,
+        isEnd: (p) => p.x === 0 && p.y === 40 && p.z === -1,
+    });
+
+    assert.equal(reached, false);
+    assert.equal(miner.active, true);
+    assert.ok(goalsSet.includes(null));
+    assert.equal(clearedControls, true);
+});
+
+test('_gotoGoalSafely returns false when pathfinder.goto resolves silently without reaching goal', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+    bot.blockAt = (pos) => ({ position: pos, name: 'stone', boundingBox: 'block' });
+
+    // Simulate mineflayer-pathfinder goto() resolving on results.path.length === 0 (noPath)
+    bot.pathfinder.goto = async () => {
+        bot.emit('path_update', { status: 'noPath', path: [] });
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+
+    const reached = await miner._gotoGoalSafely({
+        x: 0,
+        y: 40,
+        z: -1,
+        isEnd: (p) => p.x === 0 && p.y === 40 && p.z === -1,
+    });
+
+    assert.equal(reached, false);
+});
+
+test('_handleDigCorridorState does not fake progress when goto fails to move and halts after bounded reroutes', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+    bot.blockAt = (pos) => {
+        if (pos.y <= 39) {
+            return { position: pos, name: 'stone', boundingBox: 'block' };
+        }
+        return { position: pos, name: 'air', boundingBox: 'empty' };
+    };
+    // Path resolves silently without moving the bot at all
+    bot.pathfinder.goto = async () => {};
+
+    const miner = miningPlugin(bot, {
+        stepDelayMs: 1,
+        corridorLength: 5,
+        maxStuckAttempts: 2,
+        maxReroutesPerStep: 2,
+    });
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+    miner.miningVector = vec(0, 0, -1);
+
+    await miner._handleDigCorridorState();
+
+    assert.equal(miner.corridorStepsCompleted, 0);
+    assert.equal(miner.active, false);
+    assert.equal(miner.state, MinerState.EMERGENCY_STOP);
+    assert.ok(
+        bot.chatMessages.some((m) => m.includes('EMERGENCY STOP')),
+    );
+});
+
+test('_digBlockSafely times out and calls stopDigging when bot.dig hangs', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+    bot.blockAt = (pos) => ({ position: pos, name: 'stone', boundingBox: 'block' });
+
+    let stopDiggingCalled = false;
+    bot.stopDigging = () => {
+        stopDiggingCalled = true;
+    };
+    bot.digTime = () => 10;
+    bot.dig = () => new Promise(() => {});
+
+    const miner = miningPlugin(bot, { digTimeoutMs: 40 });
+    miner.active = true;
+    miner.state = MinerState.DIG_CORRIDOR;
+
+    const dug = await miner._digBlockSafely({
+        position: vec(0, 40, -1),
+        name: 'stone',
+        boundingBox: 'block',
+    });
+
+    assert.equal(dug, false);
+    assert.equal(stopDiggingCalled, true);
+    assert.equal(miner.active, true);
+});
+
+test('unreachable ore is blacklisted so SCANNING does not loop on it indefinitely', async () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(0, 40, 0);
+    bot.registry = { blocksByName: { iron_ore: { id: 15 } } };
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+
+    const orePos = vec(10, 40, 0);
+    bot.findBlocks = () => [orePos];
+    bot.blockAt = (pos) => {
+        if (pos.x === 10 && pos.y === 40 && pos.z === 0) {
+            return { position: pos, name: 'iron_ore', boundingBox: 'block' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+    bot.canDigBlock = () => false;
+    // Pathfinder cannot reach the ore (resolves without moving)
+    bot.pathfinder.goto = async () => {};
+
+    const miner = miningPlugin(bot, {
+        stepDelayMs: 1,
+        dropCollectDelayMs: 1,
+    });
+    miner.active = true;
+    miner.targetOres = ['iron_ore'];
+    miner.state = MinerState.SCANNING;
+
+    // First scan queues the ore
+    await miner._handleScanningState();
+    assert.equal(miner.state, MinerState.MINING_ORES);
+    assert.equal(miner.oreQueue.length, 1);
+
+    // Mining fails to reach/dig the ore and blacklists it instead of crashing
+    await miner._handleMiningOresState();
+    assert.equal(miner.active, true);
+    assert.equal(miner.state, MinerState.RETURN_TO_ANCHOR);
+    assert.equal(miner._unreachableOres.has('10,40,0'), true);
+
+    // Next scan skips the blacklisted ore and moves on to DIG_CORRIDOR
+    miner.state = MinerState.SCANNING;
+    await miner._handleScanningState();
+    assert.equal(miner.state, MinerState.DIG_CORRIDOR);
+});
+
+test('fluid avoidance during MINING_ORES does not overwrite anchorPos or cancel active pathfinder goal', () => {
+    const bot = createTestBot();
+    bot.entity.position = vec(5, 40, 5);
+    bot.inventory.items = () => [
+        { name: 'iron_pickaxe', slot: 36, count: 1 },
+        { name: 'iron_shovel', slot: 37, count: 1 },
+        { name: 'torch', slot: 38, count: 64 },
+    ];
+    bot.blockAt = (pos) => {
+        if (pos.x === 5 && pos.y === 40 && pos.z === 3) {
+            return { position: pos, name: 'lava', boundingBox: 'empty' };
+        }
+        return { position: pos, name: 'stone', boundingBox: 'block' };
+    };
+
+    let goalCancelled = false;
+    bot.pathfinder.setGoal = () => {
+        goalCancelled = true;
+    };
+
+    const miner = miningPlugin(bot);
+    miner.active = true;
+    miner.state = MinerState.MINING_ORES;
+    miner.miningVector = vec(0, 0, -1);
+    miner.anchorPos = vec(0, 40, 0);
+
+    miner._onPhysicsTick();
+
+    assert.equal(miner.active, true);
+    assert.deepEqual([miner.miningVector.x, miner.miningVector.z], [1, 0]);
+    assert.deepEqual([miner.anchorPos.x, miner.anchorPos.y, miner.anchorPos.z], [0, 40, 0]);
+    assert.equal(goalCancelled, false);
+});
+
+test('_haltPhysicalActions calls pathfinder.stop before setGoal(null)', () => {
+    const bot = createTestBot();
+    const calls = [];
+    bot.pathfinder.stop = () => calls.push('stop');
+    bot.pathfinder.setGoal = (g) => calls.push(`setGoal:${g}`);
+
+    const miner = miningPlugin(bot);
+    miner._haltPhysicalActions();
+
+    assert.deepEqual(calls, ['stop', 'setGoal:null']);
+});
