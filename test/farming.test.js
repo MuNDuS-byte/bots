@@ -17,10 +17,19 @@ const {
 
 installPathfinderMock();
 const farmingModule = require('../farmer-bot/farming');
-const { createFarmingPlugin } = farmingModule;
+const {
+    createFarmingPlugin,
+    pickBestHoe,
+    inferNeighborCrop,
+    isTrampledFarmlandCandidate,
+    NO_HOE_MESSAGE,
+} = farmingModule;
 
 const ITEM_IDS = {
+    netherite_hoe: 941,
     diamond_hoe: 940,
+    iron_hoe: 939,
+    wooden_hoe: 938,
     shears: 1105,
     wheat: 952,
     wheat_seeds: 951,
@@ -94,7 +103,13 @@ function createTestWorld() {
                 getProperties: () => ({ ...entry.props }),
             };
         },
-        findBlocks({ matching, point, maxDistance = 16, count = 64 }) {
+        findBlocks({
+            matching,
+            useExtraInfo = false,
+            point,
+            maxDistance = 16,
+            count = 64,
+        }) {
             const center = point.floored();
             const matchFn =
                 typeof matching === 'function'
@@ -102,6 +117,8 @@ function createTestWorld() {
                     : Array.isArray(matching)
                       ? (b) => matching.includes(b.id)
                       : (b) => b.id === matching;
+            const extraFn =
+                typeof useExtraInfo === 'function' ? useExtraInfo : null;
 
             const found = [];
             for (const [k] of map.entries()) {
@@ -109,7 +126,9 @@ function createTestWorld() {
                 const p = vec(x, y, z);
                 if (p.distanceTo(center) > maxDistance) continue;
                 const b = this.blockAt(p);
-                if (matchFn(b)) found.push(p);
+                if (!matchFn(b)) continue;
+                if (extraFn && !extraFn(b)) continue;
+                found.push(p);
             }
             found.sort((a, b) => a.distanceTo(center) - b.distanceTo(center));
             return found.slice(0, count);
@@ -122,6 +141,8 @@ function createFarmerTestBot({
     homeFilePath = null,
     dimension = 'overworld',
     idlePollMs = 40,
+    idleHomeReturnPolls = 3,
+    idleHomeReturnDistance = 48,
     openTimeoutMs = 100,
     stallTimeoutMs = 200,
 } = {}) {
@@ -140,6 +161,7 @@ function createFarmerTestBot({
         chatMessages: [],
         dugPositions: [],
         placedPositions: [],
+        tilledPositions: [],
         activatedEntities: [],
         clickCalls: [],
         currentWindow: null,
@@ -302,6 +324,15 @@ function createFarmerTestBot({
             world.set(targetPos, cropBlockName, { age: '0' });
             bot.placedPositions.push([cropBlockName, ...targetPos.toArray()]);
         },
+        activateBlock: async (block) => {
+            if (!bot.heldItem?.name?.endsWith('_hoe')) {
+                throw new Error('Must hold hoe to till dirt');
+            }
+            if (world.get(block.position).name === 'dirt') {
+                world.set(block.position, 'farmland');
+                bot.tilledPositions.push(block.position.toArray());
+            }
+        },
         activateEntity: async (entity) => {
             bot.activatedEntities.push(entity.id);
             if (bot.onActivateEntity) await bot.onActivateEntity(entity);
@@ -353,6 +384,8 @@ function createFarmerTestBot({
     const plugin = createFarmingPlugin({
         homeFilePath,
         idlePollMs,
+        idleHomeReturnPolls,
+        idleHomeReturnDistance,
         openTimeoutMs,
         stallTimeoutMs,
     });
@@ -1115,4 +1148,266 @@ test('manual deposit cancels active farm operation (including nested navigation 
     assert.equal(bot.countItem('wheat'), 16);
     assert.equal(bot.farming.active, false);
     assert.equal(bot.farming.currentTask, null);
+});
+
+test('pickBestHoe prefers highest tier hoe and returns null when none exists', () => {
+    assert.equal(pickBestHoe([]), null);
+    assert.equal(pickBestHoe([{ name: 'diamond_pickaxe' }]), null);
+    const best = pickBestHoe([
+        { name: 'wooden_hoe' },
+        { name: 'diamond_hoe' },
+        { name: 'iron_hoe' },
+        { name: 'netherite_hoe' },
+    ]);
+    assert.equal(best.name, 'netherite_hoe');
+});
+
+test('inferNeighborCrop selects majority farmland crop, tie-breaks by seed availability, falls back to diagonals, and ignores nether_wart', () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world });
+
+    // Majority vote: 2 carrots vs 1 wheat -> carrot
+    world.set(vec(1, 64, 0), 'carrots', { age: '3' });
+    world.set(vec(-1, 64, 0), 'carrots', { age: '2' });
+    world.set(vec(0, 64, 1), 'wheat', { age: '5' });
+    assert.equal(inferNeighborCrop(bot, vec(0, 64, 0)).key, 'carrot');
+
+    // Tie: 1 potato vs 1 beetroot -> prefers the one with seeds in inventory
+    const world2 = createTestWorld();
+    const bot2 = createFarmerTestBot({ world: world2 });
+    world2.set(vec(1, 64, 0), 'potatoes', { age: '2' });
+    world2.set(vec(-1, 64, 0), 'beetroots', { age: '1' });
+    assert.equal(
+        inferNeighborCrop(bot2, vec(0, 64, 0), (seed) => seed === 'beetroot_seeds')
+            .key,
+        'beetroot',
+    );
+    // Without seeds, falls back to PLANT_PRIORITY (potato before beetroot)
+    assert.equal(inferNeighborCrop(bot2, vec(0, 64, 0)).key, 'potato');
+
+    // Diagonal fallback & ignoring nether_wart
+    const world3 = createTestWorld();
+    const bot3 = createFarmerTestBot({ world: world3 });
+    world3.set(vec(1, 64, 0), 'nether_wart', { age: '3' });
+    assert.equal(inferNeighborCrop(bot3, vec(0, 64, 0)), null);
+    world3.set(vec(1, 64, 1), 'potatoes', { age: '4' });
+    assert.equal(inferNeighborCrop(bot3, vec(0, 64, 0)).key, 'potato');
+});
+
+test('startFarm reacts to trampled farmland (blockUpdate), collects dropped seeds, tills with hoe, and replants neighbor crop', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world, idlePollMs: 25 });
+    bot.farming.setHome();
+    bot.addItem('iron_hoe', 1);
+
+    // 3x1 carrot patch where middle tile gets trampled into dirt
+    world.set(vec(2, 63, 0), 'farmland');
+    world.set(vec(2, 64, 0), 'carrots', { age: '3' });
+    world.set(vec(3, 63, 0), 'farmland');
+    world.set(vec(3, 64, 0), 'carrots', { age: '3' });
+    world.set(vec(4, 63, 0), 'farmland');
+    world.set(vec(4, 64, 0), 'carrots', { age: '3' });
+
+    const farmTask = bot.farming.startFarm();
+    await flush();
+
+    // Simulate trampling tile (3, 63, 0): farmland -> dirt, crop drops carrot
+    const oldSoil = world.blockAt(vec(3, 63, 0));
+    world.set(vec(3, 63, 0), 'dirt');
+    world.set(vec(3, 64, 0), 'air');
+    const newSoil = world.blockAt(vec(3, 63, 0));
+    bot.entities[77] = {
+        id: 77,
+        name: 'item',
+        position: vec(3, 64, 0),
+        isValid: true,
+    };
+    bot.onReachDrop = (ent) => {
+        if (ent.id === 77) {
+            bot.addItem('carrot', 1);
+            ent.isValid = false;
+            delete bot.entities[77];
+        }
+    };
+    bot.emit('blockUpdate', oldSoil, newSoil);
+
+    await new Promise((r) => setTimeout(r, 80));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    assert.equal(world.get(vec(3, 63, 0)).name, 'farmland');
+    assert.equal(world.get(vec(3, 64, 0)).name, 'carrots');
+    assert.equal(world.get(vec(3, 64, 0)).props.age, '0');
+    assert.deepEqual(bot.tilledPositions, [[3, 63, 0]]);
+    assert.equal(bot.listenerCount('blockUpdate'), 0);
+});
+
+test('startFarm automatically re-tills dirt under a just-harvested crop before replanting', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world, idlePollMs: 25 });
+    bot.farming.setHome();
+    bot.addItem('diamond_hoe', 1);
+    bot.addItem('wheat_seeds', 5);
+
+    world.set(vec(2, 63, 0), 'farmland');
+    world.set(vec(2, 64, 0), 'wheat', { age: '7' });
+
+    // Simulate soil getting trampled into dirt during/right after digging the mature wheat
+    bot.onDig = async () => {
+        world.set(vec(2, 63, 0), 'dirt');
+    };
+
+    const farmTask = bot.farming.startFarm();
+    await new Promise((r) => setTimeout(r, 70));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    assert.equal(world.get(vec(2, 63, 0)).name, 'farmland');
+    assert.equal(world.get(vec(2, 64, 0)).name, 'wheat');
+    assert.equal(world.get(vec(2, 64, 0)).props.age, '0');
+    assert.deepEqual(bot.tilledPositions, [[2, 63, 0]]);
+});
+
+test('startFarm idle scan restores already-trampled dirt inside a field and ignores plain dirt outside the field', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world, idlePollMs: 25 });
+    bot.farming.setHome();
+    bot.addItem('diamond_hoe', 1);
+    bot.addItem('potato', 4);
+
+    // Interior trampled dirt at (3, 63, 0) surrounded by 2 farmland tiles with potatoes
+    world.set(vec(2, 63, 0), 'farmland');
+    world.set(vec(2, 64, 0), 'potatoes', { age: '4' });
+    world.set(vec(3, 63, 0), 'dirt');
+    world.set(vec(4, 63, 0), 'farmland');
+    world.set(vec(4, 64, 0), 'potatoes', { age: '2' });
+
+    // Plain dirt outside the field (0 farmland neighbors) -> must NOT be tilled
+    world.set(vec(0, 63, 4), 'dirt');
+    assert.equal(isTrampledFarmlandCandidate(bot, vec(3, 63, 0)), true);
+    assert.equal(isTrampledFarmlandCandidate(bot, vec(0, 63, 4)), false);
+
+    const farmTask = bot.farming.startFarm();
+    await new Promise((r) => setTimeout(r, 80));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    assert.equal(world.get(vec(3, 63, 0)).name, 'farmland');
+    assert.equal(world.get(vec(3, 64, 0)).name, 'potatoes');
+    assert.equal(world.get(vec(0, 63, 4)).name, 'dirt');
+    assert.equal(world.get(vec(0, 64, 4)).name, 'air');
+});
+
+test('startFarm warns once when no hoe is available and continues harvesting intact crops', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world, idlePollMs: 25 });
+    bot.farming.setHome();
+    bot.addItem('wheat_seeds', 5);
+
+    // Trampled dirt inside wheat patch + intact mature wheat nearby
+    world.set(vec(2, 63, 0), 'farmland');
+    world.set(vec(2, 64, 0), 'wheat', { age: '7' });
+    world.set(vec(3, 63, 0), 'dirt');
+    world.set(vec(4, 63, 0), 'farmland');
+    world.set(vec(4, 64, 0), 'wheat', { age: '3' });
+
+    const farmTask = bot.farming.startFarm();
+    await new Promise((r) => setTimeout(r, 100));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    // Intact mature wheat was harvested and replanted
+    assert.equal(world.get(vec(2, 64, 0)).name, 'wheat');
+    assert.equal(world.get(vec(2, 64, 0)).props.age, '0');
+    // Trampled dirt stayed dirt without a hoe, and warning was sent exactly once
+    assert.equal(world.get(vec(3, 63, 0)).name, 'dirt');
+    const hoeWarnings = bot.chatMessages.filter((m) => m === NO_HOE_MESSAGE);
+    assert.equal(hoeWarnings.length, 1);
+});
+
+test('startFarm finds distant mature crop beyond 256 blocks even when >300 unripe crops surround the bot', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world, idlePollMs: 25 });
+    bot.farming.setHome();
+    bot.addItem('wheat_seeds', 5);
+
+    // 18x18 = 324 unripe wheat blocks directly around the bot (would previously exhaust count: 256!)
+    for (let x = -9; x < 9; x++) {
+        for (let z = -9; z < 9; z++) {
+            world.set(vec(x, 63, z), 'farmland');
+            world.set(vec(x, 64, z), 'wheat', { age: '2' });
+        }
+    }
+
+    // One distant mature wheat at x = 300 (beyond 256, within 512)
+    world.set(vec(300, 63, 0), 'farmland');
+    world.set(vec(300, 64, 0), 'wheat', { age: '7' });
+
+    const farmTask = bot.farming.startFarm();
+    await new Promise((r) => setTimeout(r, 80));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    assert.deepEqual(bot.dugPositions, [[300, 64, 0]]);
+    assert.equal(world.get(vec(300, 64, 0)).name, 'wheat');
+    assert.equal(world.get(vec(300, 64, 0)).props.age, '0');
+});
+
+test('findTrampledFarmland ignores >150 underground dirt blocks and restores surface trampled tile', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({ world, idlePollMs: 25 });
+    bot.farming.setHome();
+    bot.addItem('diamond_hoe', 1);
+    bot.addItem('carrot', 4);
+
+    // 160 underground dirt blocks closer to bot than the trampled patch
+    for (let x = -4; x < 4; x++) {
+        for (let z = -4; z < 4; z++) {
+            for (let y = 59; y < 62; y++) {
+                world.set(vec(x, y, z), 'dirt');
+            }
+        }
+    }
+
+    // Surface trampled tile at (10, 63, 0) surrounded by carrot farmland
+    world.set(vec(9, 63, 0), 'farmland');
+    world.set(vec(9, 64, 0), 'carrots', { age: '3' });
+    world.set(vec(10, 63, 0), 'dirt');
+    world.set(vec(11, 63, 0), 'farmland');
+    world.set(vec(11, 64, 0), 'carrots', { age: '4' });
+
+    const farmTask = bot.farming.startFarm();
+    await new Promise((r) => setTimeout(r, 80));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    assert.equal(world.get(vec(10, 63, 0)).name, 'farmland');
+    assert.equal(world.get(vec(10, 64, 0)).name, 'carrots');
+});
+
+test('startFarm returns toward home after prolonged idle far from base', async () => {
+    const world = createTestWorld();
+    const bot = createFarmerTestBot({
+        world,
+        idlePollMs: 15,
+        idleHomeReturnPolls: 2,
+        idleHomeReturnDistance: 48,
+    });
+    bot.farming.setHome(); // (0, 64, 0)
+    bot.addItem('wheat_seeds', 5);
+
+    // Harvest a single mature crop 80 blocks away from home, then wait idle
+    world.set(vec(80, 63, 0), 'farmland');
+    world.set(vec(80, 64, 0), 'wheat', { age: '7' });
+
+    const farmTask = bot.farming.startFarm();
+    await new Promise((r) => setTimeout(r, 120));
+    await bot.farming.stop(false);
+    await farmTask;
+
+    assert.deepEqual(bot.dugPositions, [[80, 64, 0]]);
+    assert.ok(
+        bot.entity.position.distanceTo(vec(0, 64, 0)) <= 4,
+        `Expected bot to return near home, ended at ${bot.entity.position.toArray()}`,
+    );
 });

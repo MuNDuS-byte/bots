@@ -12,19 +12,49 @@ const MIN_RESERVE = 16;
 const NEAR_FARM_SEARCH_DISTANCE = 16;
 const MID_FARM_SEARCH_DISTANCE = 64;
 const FARM_SEARCH_MAX_DISTANCE = 256;
+const AUTO_FARM_SEARCH_MAX_DISTANCE = 512;
 const DEFAULT_HARVEST_RADIUS = 32;
 const DEFAULT_PLANT_RADIUS = 32;
 const ANIMAL_SEARCH_RADIUS = 32;
 const HOME_CHEST_RADIUS = 16;
 const FARM_IDLE_POLL_MS = 2000;
+const IDLE_HOME_RETURN_POLLS = 3;
+const IDLE_HOME_RETURN_DISTANCE = 48;
 const UNREACHABLE_COOLDOWN_MS = 60_000;
 const RECENTLY_HANDLED_MS = 3000;
 const BREED_COOLDOWN_MS = 300_000;
 const CONTAINER_OPEN_TIMEOUT_MS = 5000;
 const NAVIGATION_STALL_TIMEOUT_MS = 8000;
 const MAX_DROP_HEIGHT_DIFF = 2;
+const TRAMPLED_LISTEN_RADIUS = 16;
+const TRAMPLED_SCAN_RADIUS = 16;
+const TRAMPLED_COOLDOWN_MS = 60_000;
 
 const HOME_NOT_SET_MESSAGE = 'Home is not set. Use "sethome" first.';
+const NO_HOE_MESSAGE = 'I need a hoe to restore trampled farmland.';
+
+const HOE_TIER_RANK = {
+    netherite_hoe: 6,
+    diamond_hoe: 5,
+    iron_hoe: 4,
+    stone_hoe: 3,
+    golden_hoe: 2,
+    wooden_hoe: 1,
+};
+
+const CARDINAL_OFFSETS = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+];
+
+const DIAGONAL_OFFSETS = [
+    [1, 1],
+    [1, -1],
+    [-1, 1],
+    [-1, -1],
+];
 
 const CROPS = {
     wheat: {
@@ -202,6 +232,89 @@ function isMatureCrop(block) {
     return getCropAge(block) === spec.maxAge;
 }
 
+function pickBestHoe(items) {
+    if (!Array.isArray(items)) return null;
+    let best = null;
+    let bestRank = -1;
+    for (const item of items) {
+        if (!item || typeof item.name !== 'string') continue;
+        if (!item.name.endsWith('_hoe')) continue;
+        const rank = HOE_TIER_RANK[item.name] ?? 0;
+        if (rank > bestRank) {
+            best = item;
+            bestRank = rank;
+        }
+    }
+    return best;
+}
+
+function inferNeighborCrop(bot, cropPos, hasSeedFn = () => false) {
+    function countNeighbors(offsets) {
+        const counts = new Map();
+        for (const [dx, dz] of offsets) {
+            const neighbor = bot.blockAt(cropPos.offset(dx, 0, dz));
+            if (!neighbor) continue;
+            const spec = CROP_BY_BLOCK_NAME[neighbor.name];
+            if (!spec || spec.soil !== 'farmland') continue;
+            counts.set(spec.key, (counts.get(spec.key) || 0) + 1);
+        }
+        return counts;
+    }
+
+    let counts = countNeighbors(CARDINAL_OFFSETS);
+    if (counts.size === 0) {
+        counts = countNeighbors(DIAGONAL_OFFSETS);
+    }
+    if (counts.size === 0) return null;
+
+    let bestSpec = null;
+    let bestCount = -1;
+    let bestHasSeed = false;
+    let bestPriority = Infinity;
+
+    for (const [cropKey, count] of counts.entries()) {
+        const spec = CROPS[cropKey];
+        if (!spec) continue;
+        const hasSeed = Boolean(hasSeedFn(spec.seedItem));
+        const priority = PLANT_PRIORITY.indexOf(cropKey);
+        const normalizedPriority = priority === -1 ? Infinity : priority;
+
+        const better =
+            count > bestCount ||
+            (count === bestCount && hasSeed && !bestHasSeed) ||
+            (count === bestCount &&
+                hasSeed === bestHasSeed &&
+                normalizedPriority < bestPriority);
+
+        if (better) {
+            bestSpec = spec;
+            bestCount = count;
+            bestHasSeed = hasSeed;
+            bestPriority = normalizedPriority;
+        }
+    }
+
+    return bestSpec;
+}
+
+function isTrampledFarmlandCandidate(bot, dirtPos) {
+    const soil = bot.blockAt(dirtPos);
+    if (!soil || soil.name !== 'dirt') return false;
+    const above = bot.blockAt(dirtPos.offset(0, 1, 0));
+    if (!isAirLike(above)) return false;
+
+    let adjacentFarmland = 0;
+    for (const [dx, dz] of CARDINAL_OFFSETS) {
+        const neighborSoil = bot.blockAt(dirtPos.offset(dx, 0, dz));
+        if (neighborSoil && neighborSoil.name === 'farmland') {
+            adjacentFarmland++;
+        }
+    }
+    if (adjacentFarmland < 2) return false;
+
+    return inferNeighborCrop(bot, dirtPos.offset(0, 1, 0)) !== null;
+}
+
 function loadHomeFromDisk(filePath) {
     if (!filePath) return null;
     let raw;
@@ -287,6 +400,10 @@ function createFarmingPlugin(pluginOptions = {}) {
             ? path.join(__dirname, 'home.json')
             : pluginOptions.homeFilePath;
     const idlePollMs = pluginOptions.idlePollMs ?? FARM_IDLE_POLL_MS;
+    const idleHomeReturnPolls =
+        pluginOptions.idleHomeReturnPolls ?? IDLE_HOME_RETURN_POLLS;
+    const idleHomeReturnDistance =
+        pluginOptions.idleHomeReturnDistance ?? IDLE_HOME_RETURN_DISTANCE;
     const openTimeoutMs =
         pluginOptions.openTimeoutMs ?? CONTAINER_OPEN_TIMEOUT_MS;
     const stallTimeoutMs =
@@ -302,6 +419,9 @@ function createFarmingPlugin(pluginOptions = {}) {
         const bredCooldownMap = new Map();
         const unreachableCrops = new Map();
         const recentlyHandled = new Map();
+        const trampledQueue = new Map();
+        const trampledCooldown = new Map();
+        let warnedMissingHoe = false;
 
         let activeWindow = null;
         let activeWindowTracksBotCurrent = false;
@@ -1296,15 +1416,99 @@ function createFarmingPlugin(pluginOptions = {}) {
             }
         }
 
+        function findHoe() {
+            return pickBestHoe(getInventoryItems());
+        }
+
+        async function tillSoilIfPossible(soilPos, currentRequest) {
+            if (currentRequest !== request) return false;
+            const soilBlock = bot.blockAt(soilPos);
+            const aboveBlock = bot.blockAt(soilPos.offset(0, 1, 0));
+            if (!isAirLike(aboveBlock)) return false;
+            if (soilBlock && soilBlock.name === 'farmland') return true;
+            if (!soilBlock || soilBlock.name !== 'dirt') return false;
+
+            const hoe = findHoe();
+            if (!hoe) {
+                if (!warnedMissingHoe) {
+                    warnedMissingHoe = true;
+                    bot.chat(NO_HOE_MESSAGE);
+                }
+                return false;
+            }
+
+            if (
+                bot.entity.position.distanceTo(soilPos.offset(0.5, 1, 0.5)) >
+                4.5
+            ) {
+                const reached = await navigateTo(
+                    new GoalNear(soilPos.x, soilPos.y + 1, soilPos.z, 2),
+                    currentRequest,
+                );
+                if (!reached || currentRequest !== request) return false;
+            }
+
+            const recheckSoil = bot.blockAt(soilPos);
+            const recheckAbove = bot.blockAt(soilPos.offset(0, 1, 0));
+            const liveHoe = findHoe();
+            if (!isAirLike(recheckAbove)) return false;
+            if (recheckSoil && recheckSoil.name === 'farmland') return true;
+            if (!recheckSoil || recheckSoil.name !== 'dirt' || !liveHoe) {
+                return false;
+            }
+
+            try {
+                if (bot.heldItem?.name !== liveHoe.name) {
+                    await bot.equip(liveHoe, 'hand');
+                    if (currentRequest !== request) return false;
+                }
+                if (typeof bot.lookAt === 'function') {
+                    await bot.lookAt(
+                        recheckSoil.position.offset(0.5, 1, 0.5),
+                        true,
+                    );
+                    if (currentRequest !== request) return false;
+                }
+                if (typeof bot.activateBlock === 'function') {
+                    await bot.activateBlock(
+                        recheckSoil,
+                        new Vec3(0, 1, 0),
+                        new Vec3(0.5, 1, 0.5),
+                    );
+                } else {
+                    return false;
+                }
+                if (currentRequest !== request) return false;
+
+                for (let i = 0; i < 6; i++) {
+                    if (bot.blockAt(soilPos)?.name === 'farmland') {
+                        return true;
+                    }
+                    await waitTicks(1, currentRequest);
+                    if (currentRequest !== request) return false;
+                }
+                return bot.blockAt(soilPos)?.name === 'farmland';
+            } catch {
+                return false;
+            }
+        }
+
         async function replantIfPossible(pos, spec, currentRequest) {
             if (currentRequest !== request) return false;
             const aboveBlock = bot.blockAt(pos);
-            const soilBlock = bot.blockAt(pos.offset(0, -1, 0));
-            if (
-                !isAirLike(aboveBlock) ||
-                !soilBlock ||
-                soilBlock.name !== spec.soil
-            ) {
+            let soilBlock = bot.blockAt(pos.offset(0, -1, 0));
+            if (!isAirLike(aboveBlock) || !soilBlock) {
+                return false;
+            }
+            if (spec.soil === 'farmland' && soilBlock.name === 'dirt') {
+                const tilled = await tillSoilIfPossible(
+                    soilBlock.position,
+                    currentRequest,
+                );
+                if (!tilled || currentRequest !== request) return false;
+                soilBlock = bot.blockAt(pos.offset(0, -1, 0));
+            }
+            if (!soilBlock || soilBlock.name !== spec.soil) {
                 return false;
             }
 
@@ -1322,7 +1526,19 @@ function createFarmingPlugin(pluginOptions = {}) {
             }
 
             const recheckAbove = bot.blockAt(pos);
-            const recheckSoil = bot.blockAt(pos.offset(0, -1, 0));
+            let recheckSoil = bot.blockAt(pos.offset(0, -1, 0));
+            if (
+                spec.soil === 'farmland' &&
+                isAirLike(recheckAbove) &&
+                recheckSoil?.name === 'dirt'
+            ) {
+                const tilled = await tillSoilIfPossible(
+                    recheckSoil.position,
+                    currentRequest,
+                );
+                if (!tilled || currentRequest !== request) return false;
+                recheckSoil = bot.blockAt(pos.offset(0, -1, 0));
+            }
             const liveSeed = findInventoryItemByName(spec.seedItem);
             if (
                 !isAirLike(recheckAbove) ||
@@ -1426,6 +1642,122 @@ function createFarmingPlugin(pluginOptions = {}) {
                     bredCooldownMap.delete(id);
                 }
             }
+            for (const [k, ts] of trampledCooldown.entries()) {
+                if (now - ts >= TRAMPLED_COOLDOWN_MS) {
+                    trampledCooldown.delete(k);
+                }
+            }
+        }
+
+        function findTrampledFarmland(centerPos, radius) {
+            pruneMaps();
+            const dirtId = bot.registry?.blocksByName?.dirt?.id;
+            const isEligibleTrampled = (block) => {
+                if (!block || !block.position) return false;
+                const k = posKey(block.position);
+                if (trampledCooldown.has(k) || trampledQueue.has(k)) {
+                    return false;
+                }
+                return isTrampledFarmlandCandidate(bot, block.position);
+            };
+            const rawPositions =
+                typeof bot.findBlocks === 'function'
+                    ? bot.findBlocks({
+                          matching:
+                              dirtId !== undefined
+                                  ? dirtId
+                                  : (b) => b && b.name === 'dirt',
+                          useExtraInfo: isEligibleTrampled,
+                          point: centerPos,
+                          maxDistance: radius,
+                          count: 128,
+                      })
+                    : [];
+
+            const botPos = bot.entity.position;
+            return rawPositions
+                .map((p) =>
+                    p instanceof Vec3 ? p : new Vec3(p.x, p.y, p.z),
+                )
+                .filter((p) => {
+                    if (p.distanceTo(centerPos) > radius) return false;
+                    const k = posKey(p);
+                    if (trampledCooldown.has(k) || trampledQueue.has(k)) {
+                        return false;
+                    }
+                    return isTrampledFarmlandCandidate(bot, p);
+                })
+                .sort((a, b) => a.distanceTo(botPos) - b.distanceTo(botPos));
+        }
+
+        async function restoreTrampledSpot(soilPos, currentRequest) {
+            if (currentRequest !== request) return false;
+            const k = posKey(soilPos);
+            const cropPos = soilPos.offset(0, 1, 0);
+            const soilBlock = bot.blockAt(soilPos);
+            const aboveBlock = bot.blockAt(cropPos);
+            if (
+                !isAirLike(aboveBlock) ||
+                !soilBlock ||
+                (soilBlock.name !== 'dirt' && soilBlock.name !== 'farmland')
+            ) {
+                return false;
+            }
+
+            if (
+                bot.entity.position.distanceTo(cropPos.offset(0.5, 0.5, 0.5)) >
+                4.5
+            ) {
+                const reached = await navigateTo(
+                    new GoalNear(cropPos.x, cropPos.y, cropPos.z, 2),
+                    currentRequest,
+                );
+                if (!reached || currentRequest !== request) {
+                    if (currentRequest === request) {
+                        trampledCooldown.set(k, Date.now());
+                    }
+                    return false;
+                }
+            }
+
+            await collectNearbyDrops(cropPos, currentRequest);
+            if (currentRequest !== request) return false;
+
+            const spec = inferNeighborCrop(bot, cropPos, (seedName) =>
+                Boolean(findInventoryItemByName(seedName)),
+            );
+
+            if (bot.blockAt(soilPos)?.name === 'dirt') {
+                const tilled = await tillSoilIfPossible(
+                    soilPos,
+                    currentRequest,
+                );
+                if (!tilled || currentRequest !== request) {
+                    if (currentRequest === request) {
+                        trampledCooldown.set(k, Date.now());
+                    }
+                    return false;
+                }
+            }
+
+            if (!spec) {
+                trampledCooldown.set(k, Date.now());
+                return true;
+            }
+
+            const planted = await replantIfPossible(
+                cropPos,
+                spec,
+                currentRequest,
+            );
+            if (currentRequest !== request) return false;
+
+            if (!planted) {
+                trampledCooldown.set(k, Date.now());
+            } else {
+                recentlyHandled.set(posKey(cropPos), Date.now());
+            }
+            return true;
         }
 
         function findMatureCropsInRadius(
@@ -1434,17 +1766,22 @@ function createFarmingPlugin(pluginOptions = {}) {
             countLimit,
             skippedSet = null,
         ) {
-            const cropIds = Object.values(CROPS)
-                .map((s) => bot.registry?.blocksByName?.[s.blockName]?.id)
-                .filter((id) => id !== undefined);
+            const isEligibleMatureCrop = (block) => {
+                if (!isMatureCrop(block)) return false;
+                if (!block.position) return true;
+                const k = posKey(block.position);
+                if (skippedSet && skippedSet.has(k)) return false;
+                if (unreachableCrops.has(k) || recentlyHandled.has(k)) {
+                    return false;
+                }
+                return true;
+            };
 
             const rawPositions =
                 typeof bot.findBlocks === 'function'
                     ? bot.findBlocks({
-                          matching:
-                              cropIds.length > 0
-                                  ? cropIds
-                                  : (b) => Boolean(b && CROP_BY_BLOCK_NAME[b.name]),
+                          matching: (block) => isMatureCrop(block),
+                          useExtraInfo: isEligibleMatureCrop,
                           point: centerPos,
                           maxDistance: radius,
                           count: countLimit,
@@ -1488,6 +1825,15 @@ function createFarmingPlugin(pluginOptions = {}) {
                     skippedSet,
                 );
                 if (mid.length > 0) return mid;
+            }
+            if (maxDistance > FARM_SEARCH_MAX_DISTANCE) {
+                const far = findMatureCropsInRadius(
+                    centerPos,
+                    FARM_SEARCH_MAX_DISTANCE,
+                    256,
+                    skippedSet,
+                );
+                if (far.length > 0) return far;
             }
             return findMatureCropsInRadius(
                 centerPos,
@@ -1544,12 +1890,60 @@ function createFarmingPlugin(pluginOptions = {}) {
             const currentRequest = ++request;
             unreachableCrops.clear();
             recentlyHandled.clear();
+            trampledQueue.clear();
+            trampledCooldown.clear();
+            warnedMissingHoe = false;
+
+            const onBlockUpdate = (oldBlock, newBlock) => {
+                if (currentRequest !== request) return;
+                if (
+                    oldBlock?.name !== 'farmland' ||
+                    newBlock?.name !== 'dirt' ||
+                    !newBlock.position
+                ) {
+                    return;
+                }
+                const soilPos = newBlock.position.floored
+                    ? newBlock.position.floored()
+                    : new Vec3(
+                          Math.floor(newBlock.position.x),
+                          Math.floor(newBlock.position.y),
+                          Math.floor(newBlock.position.z),
+                      );
+                if (
+                    bot.entity?.position &&
+                    soilPos.distanceTo(bot.entity.position) >
+                        TRAMPLED_LISTEN_RADIUS
+                ) {
+                    return;
+                }
+                const k = posKey(soilPos);
+                trampledQueue.set(k, soilPos);
+                trampledCooldown.delete(k);
+            };
+
+            let removeBlockListener = () => {};
+            if (typeof bot.on === 'function') {
+                bot.on('blockUpdate', onBlockUpdate);
+                const cleanupListener = () => {
+                    if (typeof bot.removeListener === 'function') {
+                        bot.removeListener('blockUpdate', onBlockUpdate);
+                    }
+                };
+                const unregister = registerCancel(cleanupListener);
+                removeBlockListener = () => {
+                    unregister();
+                    cleanupListener();
+                };
+            }
 
             try {
                 bot.farming.active = true;
                 bot.farming.currentTask = 'farm';
                 applyFarmerMovements();
                 bot.chat('Starting autonomous farming.');
+
+                let idlePolls = 0;
 
                 while (currentRequest === request) {
                     if (isInventoryFull()) {
@@ -1561,12 +1955,70 @@ function createFarmingPlugin(pluginOptions = {}) {
                         if (!resumed || currentRequest !== request) return;
                     }
 
+                    if (trampledQueue.size > 0) {
+                        const botPos = bot.entity.position;
+                        let nearestKey = null;
+                        let nearestPos = null;
+                        let nearestDist = Infinity;
+                        for (const [tk, tPos] of trampledQueue.entries()) {
+                            const d = tPos.distanceTo(botPos);
+                            if (d < nearestDist) {
+                                nearestDist = d;
+                                nearestKey = tk;
+                                nearestPos = tPos;
+                            }
+                        }
+                        if (nearestKey !== null) {
+                            idlePolls = 0;
+                            trampledQueue.delete(nearestKey);
+                            await restoreTrampledSpot(
+                                nearestPos,
+                                currentRequest,
+                            );
+                            if (currentRequest !== request) return;
+                            continue;
+                        }
+                    }
+
                     const candidates = findMatureCrops(
                         bot.entity.position.floored(),
-                        FARM_SEARCH_MAX_DISTANCE,
+                        AUTO_FARM_SEARCH_MAX_DISTANCE,
                     );
 
                     if (candidates.length === 0) {
+                        const trampledSpots = findTrampledFarmland(
+                            bot.entity.position.floored(),
+                            TRAMPLED_SCAN_RADIUS,
+                        );
+                        if (trampledSpots.length > 0) {
+                            idlePolls = 0;
+                            await restoreTrampledSpot(
+                                trampledSpots[0],
+                                currentRequest,
+                            );
+                            if (currentRequest !== request) return;
+                            continue;
+                        }
+
+                        idlePolls++;
+                        if (idlePolls >= idleHomeReturnPolls && home) {
+                            const homePos = new Vec3(home.x, home.y, home.z);
+                            const currentDim = getCurrentDimension(bot);
+                            if (
+                                currentDim === home.dimension &&
+                                bot.entity.position.distanceTo(homePos) >
+                                    idleHomeReturnDistance
+                            ) {
+                                idlePolls = 0;
+                                await navigateTo(
+                                    new GoalNear(home.x, home.y, home.z, 3),
+                                    currentRequest,
+                                );
+                                if (currentRequest !== request) return;
+                                continue;
+                            }
+                        }
+
                         const waited = await cancellableSleep(
                             idlePollMs,
                             currentRequest,
@@ -1574,6 +2026,8 @@ function createFarmingPlugin(pluginOptions = {}) {
                         if (!waited || currentRequest !== request) return;
                         continue;
                     }
+
+                    idlePolls = 0;
 
                     const pos = candidates[0];
                     const k = posKey(pos);
@@ -1655,6 +2109,8 @@ function createFarmingPlugin(pluginOptions = {}) {
                 console.error('Farming error:', error);
                 await stop(false);
                 bot.chat('An error occurred while farming.');
+            } finally {
+                removeBlockListener();
             }
         }
 
@@ -2269,6 +2725,10 @@ defaultFarmingPlugin.SUPPORTED_PLANT_CROPS = SUPPORTED_PLANT_CROPS;
 defaultFarmingPlugin.SUPPORTED_ANIMALS = SUPPORTED_ANIMALS;
 defaultFarmingPlugin.RESERVE_LIMITS = RESERVE_LIMITS;
 defaultFarmingPlugin.DROPPABLE_CROP_FOODS = DROPPABLE_CROP_FOODS;
+defaultFarmingPlugin.NO_HOE_MESSAGE = NO_HOE_MESSAGE;
 defaultFarmingPlugin.shouldKeepFarmerItem = shouldKeepFarmerItem;
+defaultFarmingPlugin.pickBestHoe = pickBestHoe;
+defaultFarmingPlugin.inferNeighborCrop = inferNeighborCrop;
+defaultFarmingPlugin.isTrampledFarmlandCandidate = isTrampledFarmlandCandidate;
 
 module.exports = defaultFarmingPlugin;

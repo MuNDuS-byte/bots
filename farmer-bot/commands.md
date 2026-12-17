@@ -12,7 +12,7 @@ Saves the bot's current floored coordinates and dimension to `farmer-bot/home.js
 
 ## farm
 
-Runs an autonomous farming loop across loaded chunks within `maxDistance: 256` blocks: finds mature crops (`wheat`, `carrots`, `potatoes`, `beetroots`, `nether_wart`), walks to them, harvests mature crops only, collects dropped items, and replants the freed `farmland` or `soul_sand` from inventory. When no mature crops are ready, the bot periodically re-scans (`5s`) instead of stopping. If inventory fills up, the bot automatically goes to `home`, deposits excess harvest and seeds into the home chests, returns to the saved field position, and resumes farming with a fresh block scan.
+Runs an autonomous farming loop across loaded chunks within `512` blocks: finds mature crops (`wheat`, `carrots`, `potatoes`, `beetroots`, `nether_wart`) directly by maturity state (so large patches of unripe crops never hide distant ripe ones), walks to them, harvests mature crops only, collects dropped items, and replants the freed `farmland` or `soul_sand` from inventory. If `farmland` gets trampled back into `dirt` (either during farming or already present inside a crop patch), the bot uses a hoe (`*_hoe`) from its inventory to re-till the soil and plants the crop matching the neighboring tiles (collecting any dropped seeds first). When no mature crops are ready, the bot periodically re-scans (`2s`) and, if it has wandered far from `home` (`> 48` blocks), returns toward `home` after several idle scans so distant parts of a large farm stay loaded. If inventory fills up, the bot automatically goes to `home`, deposits excess harvest and seeds into the home chests, returns to the saved field position, and resumes farming with a fresh block scan.
 
 ## stop farm
 
