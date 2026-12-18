@@ -125,7 +125,26 @@ const WAIT_REMINDER_MS = 30_000;
 const ITEM_PICKUP_RADIUS = 12;
 const PLAYER_FOLLOW_MAX_RADIUS = 24;
 const DEFAULT_INVENTORY_SLOTS = 36;
+const VERTICAL_BAND_HEIGHT = 4;
+const EYE_HEIGHT = 1.62;
+const PLACE_REACH_DISTANCE = 4.2;
 const BUSY_MESSAGE = 'I am busy filling a region. Use "stop fill" first.';
+
+function posKey(pos) {
+    return `${pos.x},${pos.y},${pos.z}`;
+}
+
+function getEyePosition(bot) {
+    const p = bot.entity?.position;
+    if (!p) return new Vec3(0, EYE_HEIGHT, 0);
+    return p.offset(0, EYE_HEIGHT, 0);
+}
+
+function isWithinReach(bot, pos, maxDist = PLACE_REACH_DISTANCE) {
+    return (
+        getEyePosition(bot).distanceTo(pos.offset(0.5, 0.5, 0.5)) <= maxDist
+    );
+}
 
 function isAirOrLiquid(block) {
     if (!block) return false;
@@ -520,60 +539,87 @@ function createFillPlugin(options = {}) {
             };
         }
 
-        async function waitForResources(req, targetBlock, required, requester) {
+        async function waitForRefill(
+            req,
+            targetBlock,
+            remainingNeeded,
+            requester,
+            isInitial = false,
+        ) {
             state = 'waiting';
             let have = countItemByName(bot, targetBlock);
-            if (have >= required) return true;
+            if (have > 0) {
+                state = 'filling';
+                return true;
+            }
 
-            let lastMissing = required - have;
             let lastReminderAt = Date.now();
-            bot.chat(
-                `Need ${lastMissing} more ${targetBlock} (${have}/${required}). Drop them for me (or "stop fill").`,
-            );
+            const attemptedDrops = new Set();
+            if (isInitial) {
+                bot.chat(
+                    `Need ${remainingNeeded} ${targetBlock} (have 0). Drop some for me to start (or "stop fill").`,
+                );
+            } else {
+                bot.chat(
+                    `Out of ${targetBlock}! Need ${remainingNeeded} more to finish. Drop them for me (or "stop fill").`,
+                );
+            }
 
             while (isCurrent(req)) {
                 have = countItemByName(bot, targetBlock);
-                if (have >= required) {
+                const hasRoom =
+                    getMaxItemCapacity(bot, targetBlock) > have &&
+                    have < remainingNeeded;
+
+                const drops = hasRoom
+                    ? Object.values(bot.entities || {})
+                          .filter(
+                              (entity) =>
+                                  isDroppedItemEntity(entity) &&
+                                  entity.isValid !== false &&
+                                  !attemptedDrops.has(entity.id) &&
+                                  entity.position.distanceTo(
+                                      bot.entity.position,
+                                  ) <= ITEM_PICKUP_RADIUS,
+                          )
+                          .sort(
+                              (a, b) =>
+                                  a.position.distanceTo(bot.entity.position) -
+                                  b.position.distanceTo(bot.entity.position),
+                          )
+                    : [];
+
+                if (drops.length > 0) {
+                    const drop = drops[0];
+                    attemptedDrops.add(drop.id);
+                    const { x, y, z } = drop.position;
+                    await bot.pathfinder
+                        .goto(new GoalNear(x, y, z, 0))
+                        .catch(() => {});
+                    if (!isCurrent(req)) return false;
+                    // Re-check immediately so multiple nearby drops are collected before resuming.
+                    continue;
+                }
+
+                have = countItemByName(bot, targetBlock);
+                if (have > 0) {
+                    state = 'filling';
                     bot.chat(
-                        `Collected ${have}/${required} ${targetBlock}! Starting fill.`,
+                        `Got ${have} ${targetBlock} (${remainingNeeded} left). ${isInitial ? 'Starting fill.' : 'Resuming fill.'}`,
                     );
                     return true;
                 }
 
-                const missing = required - have;
                 const now = Date.now();
-                if (missing !== lastMissing) {
-                    lastMissing = missing;
+                if (now - lastReminderAt >= reminderIntervalMs) {
                     lastReminderAt = now;
+                    attemptedDrops.clear();
                     bot.chat(
-                        `Still need ${missing} more ${targetBlock} (${have}/${required}).`,
-                    );
-                } else if (now - lastReminderAt >= reminderIntervalMs) {
-                    lastReminderAt = now;
-                    bot.chat(
-                        `Still waiting for ${missing} more ${targetBlock} (${have}/${required}).`,
+                        `Still waiting for ${targetBlock} (${remainingNeeded} left).`,
                     );
                 }
 
-                const drops = Object.values(bot.entities || {})
-                    .filter(
-                        (entity) =>
-                            isDroppedItemEntity(entity) &&
-                            entity.position.distanceTo(bot.entity.position) <=
-                                ITEM_PICKUP_RADIUS,
-                    )
-                    .sort(
-                        (a, b) =>
-                            a.position.distanceTo(bot.entity.position) -
-                            b.position.distanceTo(bot.entity.position),
-                    );
-
-                if (drops.length > 0) {
-                    const { x, y, z } = drops[0].position;
-                    await bot.pathfinder
-                        .goto(new GoalNear(x, y, z, 0))
-                        .catch(() => {});
-                } else if (requester) {
+                if (requester) {
                     const player = bot.players?.[requester]?.entity;
                     if (player && player.position) {
                         const dist = player.position.distanceTo(
@@ -715,10 +761,7 @@ function createFillPlugin(options = {}) {
             let ref = findPlacementReference(bot, pos);
             if (!ref) return { status: 'deferred' };
 
-            const dist = bot.entity.position.distanceTo(
-                pos.offset(0.5, 0.5, 0.5),
-            );
-            if (dist > 4.2) {
+            if (!isWithinReach(bot, pos)) {
                 try {
                     await bot.pathfinder.goto(
                         new GoalNear(pos.x, pos.y, pos.z, 3),
@@ -827,16 +870,9 @@ function createFillPlugin(options = {}) {
                 return;
             }
 
-            if (plan.required > plan.maxCapacity) {
-                bot.chat(
-                    `Need ${plan.required} ${targetBlock}, which exceeds my inventory capacity (${plan.maxCapacity} max). Please split the region.`,
-                );
-                return;
-            }
-
             const currentRequest = ++request;
             active = true;
-            state = 'waiting';
+            state = plan.have > 0 ? 'filling' : 'waiting';
 
             let placed = 0;
             let replaced = 0;
@@ -845,107 +881,225 @@ function createFillPlugin(options = {}) {
             try {
                 applyFillMovements();
 
-                const ready = await waitForResources(
-                    currentRequest,
-                    targetBlock,
-                    plan.required,
-                    username,
-                );
-                if (!ready || !isCurrent(currentRequest)) return;
+                if (plan.have === 0) {
+                    const ready = await waitForRefill(
+                        currentRequest,
+                        targetBlock,
+                        plan.required,
+                        username,
+                        true,
+                    );
+                    if (!ready || !isCurrent(currentRequest)) return;
+                } else if (plan.have < plan.required) {
+                    bot.chat(
+                        `Filling ${plan.totalBlocks} blocks with ${targetBlock} (${plan.required} needed, have ${plan.have} — will pause to refill when empty).`,
+                    );
+                } else {
+                    bot.chat(
+                        `Filling ${plan.totalBlocks} blocks with ${targetBlock} (${plan.required} to place).`,
+                    );
+                }
 
                 state = 'filling';
-                bot.chat(
-                    `Filling ${plan.totalBlocks} blocks with ${targetBlock} (${plan.required} to place).`,
-                );
 
                 const { minX, maxX, minY, maxY, minZ, maxZ } = plan.bounds;
 
-                for (let y = minY; y <= maxY; y++) {
-                    if (!isCurrent(currentRequest)) return;
+                function pickNextActionableIndex(pendingList, deferredKeys) {
+                    const botPos = bot.entity?.position || new Vec3(0, 0, 0);
+                    let bestIdx = -1;
+                    let bestInReach = false;
+                    let bestY = Infinity;
+                    let bestHoriz = Infinity;
+                    let bestLoaded = false;
 
-                    let pending = [];
-                    let reverseZ = false;
-                    for (let x = minX; x <= maxX; x++) {
-                        if (reverseZ) {
-                            for (let z = maxZ; z >= minZ; z--) {
-                                pending.push(new Vec3(x, y, z));
+                    for (let i = 0; i < pendingList.length; i++) {
+                        const candidate = pendingList[i];
+                        if (deferredKeys.has(posKey(candidate))) continue;
+
+                        const block = bot.blockAt(candidate);
+                        const loaded = Boolean(block);
+                        if (loaded && block.name === targetBlock) {
+                            return i;
+                        }
+
+                        if (
+                            loaded &&
+                            isAirOrLiquid(block) &&
+                            !findPlacementReference(bot, candidate)
+                        ) {
+                            continue;
+                        }
+
+                        const inReach = loaded && isWithinReach(bot, candidate);
+                        const horiz = Math.hypot(
+                            candidate.x + 0.5 - botPos.x,
+                            candidate.z + 0.5 - botPos.z,
+                        );
+
+                        let isBetter = false;
+                        if (bestIdx === -1) {
+                            isBetter = true;
+                        } else if (inReach !== bestInReach) {
+                            isBetter = inReach;
+                        } else if (inReach) {
+                            // Inside reach: build bottom-up first, then nearest horizontally.
+                            if (candidate.y !== bestY) {
+                                isBetter = candidate.y < bestY;
+                            } else if (Math.abs(horiz - bestHoriz) > 1e-6) {
+                                isBetter = horiz < bestHoriz;
                             }
                         } else {
+                            // Outside reach: walk to the nearest horizontal column, lowest y first.
+                            if (loaded !== bestLoaded) {
+                                isBetter = loaded;
+                            } else if (Math.abs(horiz - bestHoriz) > 1e-6) {
+                                isBetter = horiz < bestHoriz;
+                            } else if (candidate.y !== bestY) {
+                                isBetter = candidate.y < bestY;
+                            }
+                        }
+
+                        if (isBetter) {
+                            bestIdx = i;
+                            bestInReach = inReach;
+                            bestY = candidate.y;
+                            bestHoriz = horiz;
+                            bestLoaded = loaded;
+                        }
+                    }
+
+                    return bestIdx;
+                }
+
+                for (
+                    let bandMinY = minY;
+                    bandMinY <= maxY;
+                    bandMinY += VERTICAL_BAND_HEIGHT
+                ) {
+                    if (!isCurrent(currentRequest)) return;
+                    const bandMaxY = Math.min(
+                        maxY,
+                        bandMinY + VERTICAL_BAND_HEIGHT - 1,
+                    );
+
+                    const pending = [];
+                    for (let y = bandMinY; y <= bandMaxY; y++) {
+                        for (let x = minX; x <= maxX; x++) {
                             for (let z = minZ; z <= maxZ; z++) {
                                 pending.push(new Vec3(x, y, z));
                             }
                         }
-                        reverseZ = !reverseZ;
                     }
 
+                    const deferredKeys = new Set();
+
                     while (pending.length > 0 && isCurrent(currentRequest)) {
-                        let madeProgress = false;
-                        const nextPending = [];
-
-                        for (const pos of pending) {
-                            if (!isCurrent(currentRequest)) return;
-
-                            let block = bot.blockAt(pos);
-                            if (!block) {
-                                try {
-                                    await bot.pathfinder.goto(
-                                        new GoalNear(pos.x, pos.y, pos.z, 3),
-                                    );
-                                } catch {
-                                    if (!isCurrent(currentRequest)) return;
-                                    skipped++;
-                                    continue;
-                                }
-                                if (!isCurrent(currentRequest)) return;
-                                block = bot.blockAt(pos);
-                                if (!block) {
-                                    skipped++;
-                                    continue;
-                                }
-                            }
-
-                            if (block.name === targetBlock) continue;
-
-                            let wasReplaced = false;
-                            if (!isAirOrLiquid(block)) {
-                                // Only dig if we either have a placement ref already,
-                                // or the block itself can be replaced once cleared.
-                                const digResult = await digForeignBlock(
-                                    currentRequest,
-                                    pos,
-                                    block,
-                                );
-                                if (digResult.cancelled) return;
-                                if (!digResult.ok) {
-                                    skipped++;
-                                    continue;
-                                }
-                                wasReplaced = true;
-                            }
-
-                            const placeResult = await placeTargetBlock(
-                                currentRequest,
-                                pos,
-                                targetBlock,
-                            );
-                            if (placeResult.status === 'cancelled') return;
-
-                            if (placeResult.status === 'placed') {
-                                placed++;
-                                if (wasReplaced) replaced++;
-                                madeProgress = true;
-                            } else if (placeResult.status === 'deferred') {
-                                nextPending.push(pos);
-                            } else {
-                                skipped++;
-                            }
-                        }
-
-                        if (!madeProgress) {
-                            skipped += nextPending.length;
+                        const idx = pickNextActionableIndex(
+                            pending,
+                            deferredKeys,
+                        );
+                        if (idx === -1) {
+                            skipped += pending.length;
                             break;
                         }
-                        pending = nextPending;
+
+                        const [pos] = pending.splice(idx, 1);
+
+                        let block = bot.blockAt(pos);
+                        if (!block) {
+                            try {
+                                await bot.pathfinder.goto(
+                                    new GoalNear(pos.x, pos.y, pos.z, 3),
+                                );
+                            } catch {
+                                if (!isCurrent(currentRequest)) return;
+                                skipped++;
+                                continue;
+                            }
+                            if (!isCurrent(currentRequest)) return;
+                            block = bot.blockAt(pos);
+                            if (!block) {
+                                skipped++;
+                                continue;
+                            }
+                        }
+
+                        if (block.name === targetBlock) continue;
+
+                        if (!isAirOrLiquid(block)) {
+                            if (
+                                block.diggable === false ||
+                                selectBestTool(bot, block).status ===
+                                    'missing_required_tool'
+                            ) {
+                                skipped++;
+                                continue;
+                            }
+                        }
+
+                        if (!findItemByName(bot, targetBlock)) {
+                            pending.push(pos);
+                            const remainingNeeded = Math.max(
+                                1,
+                                plan.required - placed,
+                            );
+                            const refilled = await waitForRefill(
+                                currentRequest,
+                                targetBlock,
+                                remainingNeeded,
+                                username,
+                                false,
+                            );
+                            if (!refilled || !isCurrent(currentRequest)) return;
+                            continue;
+                        }
+
+                        let wasReplaced = false;
+                        if (!isAirOrLiquid(block)) {
+                            const digResult = await digForeignBlock(
+                                currentRequest,
+                                pos,
+                                block,
+                            );
+                            if (digResult.cancelled) return;
+                            if (!digResult.ok) {
+                                skipped++;
+                                continue;
+                            }
+                            wasReplaced = true;
+                        }
+
+                        const placeResult = await placeTargetBlock(
+                            currentRequest,
+                            pos,
+                            targetBlock,
+                        );
+                        if (placeResult.status === 'cancelled') return;
+
+                        if (placeResult.status === 'placed') {
+                            placed++;
+                            if (wasReplaced) replaced++;
+                            deferredKeys.clear();
+                        } else if (placeResult.status === 'out_of_items') {
+                            pending.push(pos);
+                            const remainingNeeded = Math.max(
+                                1,
+                                plan.required - placed,
+                            );
+                            const refilled = await waitForRefill(
+                                currentRequest,
+                                targetBlock,
+                                remainingNeeded,
+                                username,
+                                false,
+                            );
+                            if (!refilled || !isCurrent(currentRequest)) return;
+                        } else if (placeResult.status === 'deferred') {
+                            deferredKeys.add(posKey(pos));
+                            pending.push(pos);
+                        } else {
+                            skipped++;
+                        }
                     }
                 }
 
@@ -997,9 +1151,12 @@ const fillPlugin = createFillPlugin();
 Object.assign(fillPlugin, {
     createFillPlugin,
     BUSY_MESSAGE,
+    VERTICAL_BAND_HEIGHT,
+    PLACE_REACH_DISTANCE,
     isAirOrLiquid,
     isSolidReference,
     isInteractiveBlock,
+    isWithinReach,
     normalizeBlockName,
     validatePlaceableBlockName,
     resolveTargetBlockName,

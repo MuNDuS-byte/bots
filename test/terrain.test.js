@@ -420,3 +420,22 @@ test('other commands are refused while filling, except stop fill, pos, inventory
     say(bot, 'stop fill');
     assert.equal(bot.fill.stop.mock.callCount(), 1);
 });
+
+test('give keeps pickaxes, shovels, axes, beds, and food while dropping blocks', async () => {
+    const bot = loadTerrainBot();
+    bot.inventory.slots = [
+        null,
+        { name: 'diamond_pickaxe', count: 1 },
+        { name: 'iron_shovel', count: 1 },
+        { name: 'iron_axe', count: 1 },
+        { name: 'red_bed', count: 1 },
+        { name: 'bread', count: 8 },
+        { name: 'dirt', count: 64 },
+        { name: 'cobblestone', count: 32 },
+    ];
+
+    say(bot, 'give');
+    await flush();
+
+    assert.deepEqual(bot.tossed, ['dirt', 'cobblestone']);
+});

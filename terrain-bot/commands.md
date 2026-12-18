@@ -2,6 +2,8 @@
 
 Includes all [shared commands](../shared/commands.md) (`come`, `follow`, `stop follow`, `sleep`, `give`, `boat`, `cart`, `portal`, `inventory`, `help`).
 
+During `give`, the bot keeps pickaxes, shovels, axes, beds, and food while dropping other items and blocks.
+
 ## dig forward [\<height\> \<width\> \<distance\>]
 
 Without arguments, the bot endlessly digs a four-block-high, one-block-wide tunnel straight ahead. When `<height>` (`1–6`), `<width>` (`1–7`), and `<distance>` (`>= 1`) are provided as positive integers, the bot digs a tunnel of that height and width (centered perpendicular to its facing direction) for up to `<distance>` blocks forward and stops once the target distance is reached. Note that `height = 1` requires clear head space above the block for the bot to step forward. In both modes, it stops with a message if there is nothing to break within 10 blocks (or within the remaining distance), if there is water, lava or a hostile mob, or if there is stone ahead and it has no pickaxe.
@@ -47,9 +49,9 @@ Stops clearing the current region, cancels movement and digging, and returns the
 
 Fills the cuboid defined by `pos1` and `pos2` with `<block>` (e.g. `fill dirt`, `fill stone_bricks`). When `<block>` is omitted (`fill`), uses the block currently held in your hand.
 
-Before starting, the bot counts how many blocks are actually needed (excluding cells that already match `<block>` and unbreakable blocks) and checks that the amount fits in its inventory. If it does not yet have 100% of the needed blocks, it reports the shortage in chat, waits near you while picking up dropped items, and automatically starts once everything is collected.
+Before starting, the bot counts how many blocks are actually needed (excluding cells that already match `<block>` and unbreakable blocks). If it already has some blocks in its inventory, it starts filling immediately; whenever it runs out of `<block>` (or starts with 0), it pauses, announces how many blocks remain, waits near you while picking up dropped stacks, and automatically resumes right where it left off. This allows filling regions larger than a single inventory.
 
-During filling, the bot works bottom-to-top using multi-pass support detection so platforms and overhangs build smoothly, breaks and replaces any different breakable blocks in the region using the best available tool, overwrites liquids, steps off a target cell before placing, and sneaks when clicking interactive reference blocks. Refused while sleeping; while filling or waiting for resources, all other commands (except `help`, `inventory`, `pos`, and `stop fill`) are refused until `stop fill` is used.
+During filling, the bot works bottom-to-top in 4-block vertical bands, prioritizing every reachable block around its current position (lowest `y` first) before moving along the structure so walls are built in a single pass instead of walking back and forth per layer. It breaks and replaces any different breakable blocks in the region using the best available tool, overwrites liquids, steps off a target cell before placing, and sneaks when clicking interactive reference blocks. Refused while sleeping; while filling or waiting for resources, all other commands (except `help`, `inventory`, `pos`, and `stop fill`) are refused until `stop fill` is used.
 
 ## stop fill
 
