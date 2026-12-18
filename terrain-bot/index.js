@@ -141,6 +141,12 @@ createBaseBot(connection, {
         'fill [<block>]',
         'stop fill',
     ],
+    keepItem(item) {
+        return (
+            item.name.endsWith('_pickaxe') ||
+            item.name.endsWith('_shovel')
+        );
+    },
     isBotCommand(command) {
         return (
             isDigForwardCommand(command) ||

@@ -19,6 +19,7 @@ const {
     createFillPlugin,
     resolveTargetBlockName,
     computeFillPlan,
+    isWithinReach,
 } = fillModule;
 
 const BLOCK_REGISTRY = {
@@ -275,7 +276,7 @@ test('resolveTargetBlockName accepts explicit names and player held block, rejec
     });
 });
 
-test('computeFillPlan excludes already-matching and unbreakable blocks and rejects oversized regions', async () => {
+test('computeFillPlan excludes already-matching and unbreakable blocks and allows oversized regions via batch refill', async () => {
     const world = makeFlatFloor(0, 2, 0, 0, 63);
     world.setBlock(vec(0, 64, 0), 'dirt');
     world.setBlock(vec(1, 64, 0), 'bedrock');
@@ -283,7 +284,8 @@ test('computeFillPlan excludes already-matching and unbreakable blocks and rejec
 
     const { bot } = createFillTestBot({
         world,
-        inventory: [{ name: 'dirt', count: 1 }],
+        inventory: [],
+        pluginOptions: { waitPollMs: 50 },
     });
 
     const plan = computeFillPlan(
@@ -296,17 +298,21 @@ test('computeFillPlan excludes already-matching and unbreakable blocks and rejec
     assert.equal(plan.alreadyMatching, 1);
     assert.equal(plan.unbreakable, 1);
     assert.equal(plan.required, 1);
-    assert.equal(plan.missing, 0);
+    assert.equal(plan.missing, 1);
 
-    // Region larger than 36 * 64 = 2304 blocks is refused immediately.
+    // Region larger than 36 * 64 = 2304 blocks is allowed and waits for the first batch!
     bot.fill.setPos(1, 0, 64, 0);
     bot.fill.setPos(2, 50, 64, 50); // 51x1x51 = 2601 blocks
     bot.chatMessages.length = 0;
-    await bot.fill.start('Steve', 'dirt');
-    assert.equal(bot.fill.active, false);
+    const fillPromise = bot.fill.start('Steve', 'dirt');
+    await flush();
+    assert.equal(bot.fill.active, true);
+    assert.equal(bot.fill.state, 'waiting');
     assert.ok(
-        bot.chatMessages.some((m) => m.includes('exceeds my inventory capacity')),
+        bot.chatMessages.some((m) => m.includes('Need 2599 dirt (have 0)')),
     );
+    bot.fill.stop(true);
+    await fillPromise;
 });
 
 test('fill replaces foreign solid blocks with best tool, overwrites water, skips bedrock, and restores movements', async () => {
@@ -347,30 +353,45 @@ test('fill replaces foreign solid blocks with best tool, overwrites water, skips
     );
 });
 
-test('fill waits for 100% resources, picks up dropped items, and auto-starts', async () => {
-    const world = makeFlatFloor(-2, 4, -2, 2, 63);
+test('fill starts immediately with available blocks and pauses to auto-refill across multiple batches', async () => {
+    const world = makeFlatFloor(-2, 6, -2, 2, 63);
     const { bot } = createFillTestBot({
         world,
-        inventory: [{ name: 'oak_planks', count: 1 }],
+        inventory: [{ name: 'oak_planks', count: 2 }],
         pluginOptions: { waitPollMs: 10 },
     });
 
     bot.fill.setPos(1, 0, 64, 0);
-    bot.fill.setPos(2, 2, 64, 0); // 3 blocks needed, have 1 -> missing 2
+    bot.fill.setPos(2, 4, 64, 0); // 5 blocks needed, starts with 2
 
-    const dropPos = vec(-1, 64, 0);
-    bot.entities[42] = {
-        id: 42,
-        name: 'item',
-        position: dropPos,
-        isValid: true,
+    const refillBatches = [2, 1];
+    let nextDropId = 40;
+    let activeDrop = null;
+
+    // Spawn a drop whenever the bot announces it ran out of blocks
+    const origChat = bot.chat.bind(bot);
+    bot.chat = (msg) => {
+        origChat(msg);
+        if (msg.startsWith('Out of oak_planks!') && refillBatches.length > 0) {
+            const amount = refillBatches.shift();
+            const id = nextDropId++;
+            const pos = vec(-1, 64, 0);
+            activeDrop = { id, amount, pos };
+            bot.entities[id] = { id, name: 'item', position: pos, isValid: true };
+        }
     };
+
     const origGoto = bot.pathfinder.goto;
     bot.pathfinder.goto = mock.fn(async (goal) => {
         await origGoto(goal);
-        if (bot.entities[42] && bot.entity.position.distanceTo(dropPos) <= 1.5) {
-            bot.inventory.addItem('oak_planks', 2);
-            delete bot.entities[42];
+        if (
+            activeDrop &&
+            bot.entities[activeDrop.id] &&
+            bot.entity.position.distanceTo(activeDrop.pos) <= 1.5
+        ) {
+            bot.inventory.addItem('oak_planks', activeDrop.amount);
+            delete bot.entities[activeDrop.id];
+            activeDrop = null;
         }
     });
 
@@ -378,12 +399,74 @@ test('fill waits for 100% resources, picks up dropped items, and auto-starts', a
 
     assert.ok(
         bot.chatMessages.some((m) =>
-            m.includes('Need 2 more oak_planks (1/3). Drop them for me'),
+            m.includes('5 needed, have 2 — will pause to refill when empty'),
         ),
     );
     assert.ok(
         bot.chatMessages.some((m) =>
-            m.includes('Collected 3/3 oak_planks! Starting fill.'),
+            m.includes('Out of oak_planks! Need 3 more to finish.'),
+        ),
+    );
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Out of oak_planks! Need 1 more to finish.'),
+        ),
+    );
+    assert.ok(
+        bot.chatMessages.some((m) => m.includes('Resuming fill.')),
+    );
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Finished filling region with oak_planks (5 placed).'),
+        ),
+    );
+    for (let x = 0; x <= 4; x++) {
+        assert.equal(bot.blockAt(vec(x, 64, 0)).name, 'oak_planks');
+    }
+});
+
+test('fill starting with 0 blocks waits, collects multiple nearby drops, and builds', async () => {
+    const world = makeFlatFloor(-2, 4, -2, 2, 63);
+    const { bot } = createFillTestBot({
+        world,
+        inventory: [],
+        pluginOptions: { waitPollMs: 10 },
+    });
+
+    bot.fill.setPos(1, 0, 64, 0);
+    bot.fill.setPos(2, 2, 64, 0); // 3 blocks needed, have 0
+
+    // Two drops lying nearby (2 + 1 = 3): bot should pick up both before starting!
+    const drops = [
+        { id: 51, pos: vec(-1, 64, 0), amount: 2 },
+        { id: 52, pos: vec(-1, 64, 1), amount: 1 },
+    ];
+    for (const d of drops) {
+        bot.entities[d.id] = { id: d.id, name: 'item', position: d.pos, isValid: true };
+    }
+
+    const origGoto = bot.pathfinder.goto;
+    bot.pathfinder.goto = mock.fn(async (goal) => {
+        await origGoto(goal);
+        for (const d of drops) {
+            if (
+                bot.entities[d.id] &&
+                bot.entity.position.distanceTo(d.pos) <= 1.5
+            ) {
+                bot.inventory.addItem('oak_planks', d.amount);
+                delete bot.entities[d.id];
+            }
+        }
+    });
+
+    await bot.fill.start('Steve', 'oak_planks');
+
+    assert.ok(
+        bot.chatMessages.some((m) => m.includes('Need 3 oak_planks (have 0)')),
+    );
+    assert.ok(
+        bot.chatMessages.some((m) =>
+            m.includes('Got 3 oak_planks (3 left). Starting fill.'),
         ),
     );
     for (let x = 0; x <= 2; x++) {
@@ -462,4 +545,55 @@ test('stop fill cancels resource waiting immediately and restores movements', as
     assert.equal(bot.fill.state, 'idle');
     assert.equal(bot.pathfinder.movements, 'initial-movements');
     assert.ok(bot.chatMessages.includes('Stopped filling.'));
+});
+
+test('wall fill builds all reachable vertical layers in one pass instead of walking back and forth per layer', async () => {
+    const world = makeFlatFloor(-1, 11, -1, 3, 63);
+    const { bot } = createFillTestBot({
+        world,
+        inventory: [{ name: 'cobblestone', count: 64 }],
+    });
+    bot.entity.position = vec(0.5, 64, 1.5);
+
+    // Eye-level reach check: block 3 above feet (y=67) is reachable from ground y=64
+    assert.equal(isWithinReach(bot, vec(0, 67, 0)), true);
+
+    // 10-wide, 3-tall wall (30 blocks)
+    bot.fill.setPos(1, 0, 64, 0);
+    bot.fill.setPos(2, 9, 66, 0);
+
+    // Keep goto standing beside the wall (z=1) just like real pathfinder GoalNear
+    bot.pathfinder.goto = mock.fn(async (goal) => {
+        if (goal && typeof goal.x === 'number') {
+            const standZ = goal.z === 0 ? 1.5 : goal.z + 0.5;
+            bot.entity.position = vec(goal.x + 0.5, 64, standZ);
+        }
+    });
+
+    await bot.fill.start('Steve', 'cobblestone');
+
+    assert.equal(bot.placements.length, 30);
+    for (let x = 0; x <= 9; x++) {
+        for (let y = 64; y <= 66; y++) {
+            assert.equal(bot.blockAt(vec(x, y, 0)).name, 'cobblestone');
+        }
+    }
+
+    // Upper blocks near x=0 (y=66) must be placed BEFORE walking out to far end x=9 (y=64)!
+    const topNearIdx = bot.placements.findIndex(
+        (p) => p.pos.x === 0 && p.pos.y === 66,
+    );
+    const bottomFarIdx = bot.placements.findIndex(
+        (p) => p.pos.x === 9 && p.pos.y === 64,
+    );
+    assert.ok(
+        topNearIdx !== -1 && bottomFarIdx !== -1 && topNearIdx < bottomFarIdx,
+        `Expected (0,66,0) [idx=${topNearIdx}] to be placed before (9,64,0) [idx=${bottomFarIdx}]`,
+    );
+
+    // Should traverse the 10-block wall in only 2-3 hops total!
+    assert.ok(
+        bot.pathfinder.goto.mock.callCount() <= 4,
+        `Expected <= 4 pathfinder moves for 10x3 wall, got ${bot.pathfinder.goto.mock.callCount()}`,
+    );
 });
