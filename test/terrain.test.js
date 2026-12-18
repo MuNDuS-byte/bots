@@ -40,6 +40,30 @@ function loadTerrainBot() {
             stop: mock.fn(),
         };
     });
+    let selection = { pos1: null, pos2: null };
+    mockModule('./terrain-bot/fill', (b) => {
+        b.fill = {
+            active: false,
+            state: 'idle',
+            getSelection: mock.fn(() => ({
+                pos1: selection.pos1 ? { ...selection.pos1 } : null,
+                pos2: selection.pos2 ? { ...selection.pos2 } : null,
+            })),
+            setSelectionForTest(next) {
+                selection = next;
+            },
+            setPos: mock.fn((slot, x, y, z) => {
+                selection[`pos${slot}`] = { x, y, z };
+            }),
+            setPosFromPlayer: mock.fn(),
+            showSelection: mock.fn(),
+            clearSelection: mock.fn(() => {
+                selection = { pos1: null, pos2: null };
+            }),
+            start: mock.fn(async () => {}),
+            stop: mock.fn(),
+        };
+    });
     delete require.cache[SHARED_PATH];
     delete require.cache[TERRAIN_INDEX];
     require(TERRAIN_INDEX);
@@ -57,6 +81,7 @@ test('terrain bot connects to localhost:25556 with terrain username and loads pl
     });
     assert.ok(bot.digForward);
     assert.ok(bot.worldEdit);
+    assert.ok(bot.fill);
 });
 
 test('dig forward restarts the dig task and refuses while sleeping', () => {
@@ -239,4 +264,159 @@ test('terrain bot ignores lumberjack and miner commands', () => {
 
     assert.equal(bot.digForward.stop.mock.callCount(), 0);
     assert.deepEqual(bot.chatMessages, []);
+});
+
+test('pos1, pos2, pos, and pos clear support feet, under, explicit coords, and preserve follow', () => {
+    const bot = loadTerrainBot();
+    addPlayer(bot, 'Steve');
+
+    say(bot, 'follow');
+    const goalsAfterFollow = bot.pathfinder.goals.length;
+
+    say(bot, '  POS1  ', 'Alex');
+    say(bot, 'pos1 under', 'Alex');
+    say(bot, 'pos1 -5 64 10', 'Alex');
+    say(bot, 'terrain pos2', 'Alex');
+    say(bot, 'pos2 under', 'Alex');
+    say(bot, 'pos2 0 70 -0', 'Alex');
+    say(bot, 'pos', 'Alex');
+    say(bot, 'pos clear', 'Alex');
+
+    assert.equal(bot.pathfinder.goals.length, goalsAfterFollow);
+    assert.deepEqual(bot.fill.setPosFromPlayer.mock.calls[0].arguments, [
+        1,
+        'Alex',
+        false,
+    ]);
+    assert.deepEqual(bot.fill.setPosFromPlayer.mock.calls[1].arguments, [
+        1,
+        'Alex',
+        true,
+    ]);
+    assert.deepEqual(bot.fill.setPos.mock.calls[0].arguments, [1, -5, 64, 10]);
+    assert.deepEqual(bot.fill.setPosFromPlayer.mock.calls[2].arguments, [
+        2,
+        'Alex',
+        false,
+    ]);
+    assert.deepEqual(bot.fill.setPosFromPlayer.mock.calls[3].arguments, [
+        2,
+        'Alex',
+        true,
+    ]);
+    assert.deepEqual(bot.fill.setPos.mock.calls[1].arguments, [2, 0, 70, 0]);
+    assert.equal(bot.fill.showSelection.mock.callCount(), 1);
+    assert.equal(bot.fill.clearSelection.mock.callCount(), 1);
+
+    // Invalid pos arguments report usage
+    bot.chatMessages.length = 0;
+    say(bot, 'pos1 1 2');
+    say(bot, 'pos2 foo');
+    assert.deepEqual(bot.chatMessages, [
+        'Usage: pos1 [under|<x> <y> <z>]',
+        'Usage: pos2 [under|<x> <y> <z>]',
+    ]);
+});
+
+test('clear without arguments uses pos1/pos2 selection or reports incomplete selection', async () => {
+    const bot = loadTerrainBot();
+
+    say(bot, 'clear');
+    await flush();
+    assert.equal(bot.worldEdit.start.mock.callCount(), 0);
+    assert.ok(bot.chatMessages[0].includes('Selection is incomplete'));
+
+    bot.chatMessages.length = 0;
+    bot.fill.setSelectionForTest({
+        pos1: { x: 1, y: 64, z: 2 },
+        pos2: { x: 4, y: 66, z: 5 },
+    });
+    bot.digForward.active = true;
+    say(bot, 'clear');
+    await flush();
+
+    assert.equal(bot.digForward.stop.mock.callCount(), 1);
+    assert.equal(bot.worldEdit.start.mock.callCount(), 1);
+    assert.deepEqual(bot.worldEdit.start.mock.calls[0].arguments, [
+        1,
+        64,
+        2,
+        4,
+        66,
+        5,
+    ]);
+});
+
+test('fill starts with explicit block or player hand, stops digForward, rejects invalid args and sleeping', async () => {
+    const bot = loadTerrainBot();
+    bot.digForward.active = true;
+
+    say(bot, '  FILL   COBBLESTONE  ', 'Alex');
+    await flush();
+    assert.equal(bot.digForward.stop.mock.callCount(), 1);
+    assert.deepEqual(bot.fill.start.mock.calls[0].arguments, [
+        'Alex',
+        'cobblestone',
+    ]);
+
+    say(bot, 'fill', 'Alex');
+    await flush();
+    assert.deepEqual(bot.fill.start.mock.calls[1].arguments, ['Alex', null]);
+
+    say(bot, 'fill dirt extra');
+    assert.deepEqual(bot.chatMessages, ['Usage: fill [<block>]']);
+
+    bot.chatMessages.length = 0;
+    bot.isSleeping = true;
+    say(bot, 'fill dirt');
+    assert.deepEqual(bot.chatMessages, ['I cannot fill a region while sleeping.']);
+    assert.equal(bot.fill.start.mock.callCount(), 2);
+});
+
+test('other commands are refused while filling, except stop fill, pos, inventory, and help', () => {
+    const bot = loadTerrainBot();
+    addPlayer(bot);
+    bot.fill.active = true;
+
+    const refused = [
+        'come',
+        'follow',
+        'stop follow',
+        'give',
+        'sleep',
+        'boat',
+        'cart',
+        'portal',
+        'dig forward',
+        'pos1',
+        'pos2',
+        'pos clear',
+        'clear',
+        'clear 0 64 0 1 64 1',
+        'fill',
+        'fill dirt',
+    ];
+    for (const command of refused) {
+        say(bot, command);
+    }
+
+    assert.equal(bot.chatMessages.length, refused.length);
+    assert.ok(
+        bot.chatMessages.every(
+            (m) => m === 'I am busy filling a region. Use "stop fill" first.',
+        ),
+    );
+
+    bot.chatMessages.length = 0;
+    say(bot, 'pos');
+    assert.equal(bot.fill.showSelection.mock.callCount(), 1);
+
+    say(bot, 'inventory');
+    assert.ok(bot.chatMessages.some((m) => m.includes('empty')));
+
+    say(bot, 'help');
+    assert.ok(bot.chatMessages.join(' ').includes('fill [<block>]'));
+
+    say(bot, 'stop fill');
+    assert.equal(bot.fill.stop.mock.callCount(), 1);
 });

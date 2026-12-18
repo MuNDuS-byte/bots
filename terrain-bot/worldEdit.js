@@ -165,7 +165,7 @@ function selectBestTool(bot, block) {
     return { status: 'hand', item: null };
 }
 
-module.exports = function worldEdit(bot) {
+function worldEdit(bot) {
     let request = 0;
     let previousMovements;
 
@@ -316,4 +316,9 @@ module.exports = function worldEdit(bot) {
 
         if (announce) bot.chat('Stopped clearing.');
     }
-};
+}
+
+worldEdit.isClearable = isClearable;
+worldEdit.selectBestTool = selectBestTool;
+
+module.exports = worldEdit;
