@@ -946,7 +946,10 @@ function createBaseBot(connection, options = {}) {
 
         inventoryRequest++;
 
-        if (onCommand && onCommand({ bot, username, command, shared })) {
+        if (
+            onCommand &&
+            onCommand({ bot, username, command, rawMessage: message, shared })
+        ) {
             return;
         }
 
