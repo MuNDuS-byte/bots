@@ -49,6 +49,24 @@ function loadBuilderBot() {
     });
 
     mockModule('./builder-bot/lamppost', fakePlugin);
+
+    const fakeSchematicPlugin = (b) => {
+        b.schematicBuilder = {
+            active: false,
+            state: 'idle',
+            listAvailable: mock.fn(() => []),
+            showInfo: mock.fn(async () => null),
+            showStatus: mock.fn(),
+            start: mock.fn(async () => {}),
+            resume: mock.fn(async () => {}),
+            cancelSaved: mock.fn(() => true),
+            stop: mock.fn(),
+        };
+    };
+    fakeSchematicPlugin.BUSY_MESSAGE =
+        'I am busy building a schematic. Use "stop build" first.';
+    mockModule('./builder-bot/schematicBuilder', fakeSchematicPlugin);
+
     delete require.cache[SHARED_PATH];
     delete require.cache[BUILDER_INDEX];
     require(BUILDER_INDEX);
@@ -249,10 +267,163 @@ test('give keeps builder tools, beds, and food while dropping building materials
 
 test('ignores unintended lamp aliases', () => {
     const bot = loadBuilderBot();
-    for (const cmd of ['lamp', 'lamps', 'build lamp', 'stop lamps', 'lamp start']) {
+    for (const cmd of ['lamp', 'lamps', 'place lamp', 'stop lamps', 'lamp start']) {
         say(bot, cmd);
     }
     assert.deepEqual(bot.chatMessages, []);
     assert.equal(bot.lamppost.startBuild.mock.callCount(), 0);
     assert.equal(bot.lamppost.stop.mock.callCount(), 0);
+});
+
+test('build commands route list, info, status, start with case-preserved URL, coords, and stop build', async () => {
+    const bot = loadBuilderBot();
+    addPlayer(bot, 'Alex');
+
+    say(bot, 'build list', 'Alex');
+    say(bot, 'build status', 'Alex');
+    say(bot, 'builder build info https://Example.com/MyHouse.litematic', 'Alex');
+    await flush();
+
+    assert.equal(bot.schematicBuilder.listAvailable.mock.callCount(), 1);
+    assert.equal(bot.schematicBuilder.showStatus.mock.callCount(), 1);
+    assert.deepEqual(bot.schematicBuilder.showInfo.mock.calls[0].arguments, [
+        'https://Example.com/MyHouse.litematic',
+    ]);
+
+    say(bot, 'follow', 'Alex');
+    say(bot, 'build https://Example.com/Builds/Tower_V2.schem', 'Alex');
+    await flush();
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+    assert.deepEqual(bot.schematicBuilder.start.mock.calls[0].arguments, [
+        'Alex',
+        'https://Example.com/Builds/Tower_V2.schem',
+        null,
+        null,
+    ]);
+
+    say(bot, 'build Cabin 10 64 -5 east', 'Alex');
+    await flush();
+    assert.deepEqual(bot.schematicBuilder.start.mock.calls[1].arguments, [
+        'Alex',
+        'Cabin',
+        { x: 10, y: 64, z: -5 },
+        'east',
+    ]);
+
+    say(bot, 'build Cabin s', 'Alex');
+    await flush();
+    assert.deepEqual(bot.schematicBuilder.start.mock.calls[2].arguments, [
+        'Alex',
+        'Cabin',
+        null,
+        'south',
+    ]);
+
+    // Invalid args and sleeping state
+    bot.chatMessages.length = 0;
+    say(bot, 'build');
+    say(bot, 'build house 1 2');
+    say(bot, 'build info');
+    assert.deepEqual(bot.chatMessages, [
+        'Usage: build <name|url> [<x> <y> <z> [north|south|east|west]]',
+        'Usage: build <name|url> [<x> <y> <z> [north|south|east|west]]',
+        'Usage: build info <name|url>',
+    ]);
+
+    bot.chatMessages.length = 0;
+    bot.isSleeping = true;
+    say(bot, 'build house');
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot build schematics while sleeping.',
+    ]);
+});
+
+test('while schematic build is active, other commands are refused except stop build, read-only commands, inventory, and help', () => {
+    const bot = loadBuilderBot();
+    addPlayer(bot, 'Steve');
+    bot.schematicBuilder.active = true;
+
+    const refused = [
+        'come',
+        'follow',
+        'give',
+        'sleep',
+        'boat',
+        'cart',
+        'portal',
+        'lamp add',
+        'lamp build',
+        'build house',
+    ];
+    for (const cmd of refused) {
+        say(bot, cmd);
+    }
+
+    assert.equal(bot.chatMessages.length, refused.length);
+    assert.ok(
+        bot.chatMessages.every(
+            (m) =>
+                m ===
+                'I am busy building a schematic. Use "stop build" first.',
+        ),
+    );
+
+    bot.chatMessages.length = 0;
+    say(bot, 'build list');
+    say(bot, 'build status');
+    say(bot, 'build info house');
+    say(bot, 'lamp list');
+    say(bot, 'inventory');
+    say(bot, 'help');
+    assert.equal(bot.schematicBuilder.listAvailable.mock.callCount(), 1);
+    assert.equal(bot.schematicBuilder.showStatus.mock.callCount(), 1);
+    assert.equal(bot.schematicBuilder.showInfo.mock.callCount(), 1);
+    assert.equal(bot.lamppost.listPoints.mock.callCount(), 1);
+    assert.ok(bot.chatMessages.some((m) => m.includes('empty')));
+    assert.ok(bot.chatMessages.join(' ').includes('build list'));
+
+    say(bot, 'stop build');
+    assert.equal(bot.schematicBuilder.stop.mock.callCount(), 1);
+    assert.deepEqual(bot.schematicBuilder.stop.mock.calls[0].arguments, [true]);
+});
+
+test('build resume and build cancel route properly without triggering build <ref>', async () => {
+    const bot = loadBuilderBot();
+    addPlayer(bot, 'Alex');
+
+    say(bot, 'follow', 'Alex');
+    say(bot, 'build resume', 'Alex');
+    await flush();
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+    assert.equal(bot.schematicBuilder.resume.mock.callCount(), 1);
+    assert.deepEqual(bot.schematicBuilder.resume.mock.calls[0].arguments, [
+        'Alex',
+    ]);
+    assert.equal(bot.schematicBuilder.start.mock.callCount(), 0);
+
+    say(bot, 'builder build cancel', 'Alex');
+    assert.equal(bot.schematicBuilder.cancelSaved.mock.callCount(), 1);
+    assert.equal(bot.schematicBuilder.start.mock.callCount(), 0);
+
+    // build resume is refused while sleeping
+    bot.chatMessages.length = 0;
+    bot.isSleeping = true;
+    say(bot, 'build resume', 'Alex');
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot build schematics while sleeping.',
+    ]);
+    assert.equal(bot.schematicBuilder.resume.mock.callCount(), 1);
+
+    // Both build resume and build cancel are refused while build is active
+    bot.isSleeping = false;
+    bot.schematicBuilder.active = true;
+    bot.chatMessages.length = 0;
+    say(bot, 'build resume', 'Alex');
+    say(bot, 'build cancel', 'Alex');
+    assert.deepEqual(bot.chatMessages, [
+        'I am busy building a schematic. Use "stop build" first.',
+        'I am busy building a schematic. Use "stop build" first.',
+    ]);
+    assert.equal(bot.schematicBuilder.resume.mock.callCount(), 1);
+    assert.equal(bot.schematicBuilder.cancelSaved.mock.callCount(), 1);
 });
