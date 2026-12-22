@@ -64,6 +64,13 @@ function loadTerrainBot() {
             stop: mock.fn(),
         };
     });
+    mockModule('./terrain-bot/metro', (b) => {
+        b.metro = {
+            active: false,
+            start: mock.fn(async () => {}),
+            stop: mock.fn(),
+        };
+    });
     delete require.cache[SHARED_PATH];
     delete require.cache[TERRAIN_INDEX];
     require(TERRAIN_INDEX);
@@ -82,14 +89,21 @@ test('terrain bot connects to localhost:25556 with terrain username and loads pl
     assert.ok(bot.digForward);
     assert.ok(bot.worldEdit);
     assert.ok(bot.fill);
+    assert.ok(bot.metro);
 });
 
 test('dig forward restarts the dig task and refuses while sleeping', () => {
     const bot = loadTerrainBot();
+    addPlayer(bot);
     say(bot, 'dig forward');
     assert.deepEqual(bot.digForward.stop.mock.calls[0].arguments, [false]);
     assert.equal(bot.digForward.start.mock.callCount(), 1);
-    assert.deepEqual(bot.digForward.start.mock.calls[0].arguments, []);
+    assert.deepEqual(bot.digForward.start.mock.calls[0].arguments, [
+        4,
+        1,
+        null,
+        'north',
+    ]);
     assert.equal(bot.pathfinder.goals.at(-1).goal, null);
 
     bot.isSleeping = true;
@@ -100,13 +114,24 @@ test('dig forward restarts the dig task and refuses while sleeping', () => {
 
 test('dig forward parses custom height, width, and distance and rejects invalid arguments without interrupting active digging', () => {
     const bot = loadTerrainBot();
+    addPlayer(bot);
     say(bot, '  DIG   FORWARD   2   3   15  ');
     assert.equal(bot.digForward.start.mock.callCount(), 1);
-    assert.deepEqual(bot.digForward.start.mock.calls[0].arguments, [2, 3, 15]);
+    assert.deepEqual(bot.digForward.start.mock.calls[0].arguments, [
+        2,
+        3,
+        15,
+        'north',
+    ]);
 
     say(bot, 'dig forward 6 7 1');
     assert.equal(bot.digForward.start.mock.callCount(), 2);
-    assert.deepEqual(bot.digForward.start.mock.calls[1].arguments, [6, 7, 1]);
+    assert.deepEqual(bot.digForward.start.mock.calls[1].arguments, [
+        6,
+        7,
+        1,
+        'north',
+    ]);
 
     // Invalid arguments must not start a new task or stop an active one.
     bot.digForward.active = true;
@@ -135,7 +160,7 @@ test('dig forward parses custom height, width, and distance and rejects invalid 
         bot.chatMessages.every(
             (m) =>
                 m ===
-                'Usage: dig forward [<height> <width> <distance>] (positive integers, height 1-6, width 1-7).',
+                'Usage: dig forward [<height> <width> <distance>] [<north|south|east|west>] (positive integers, height 1-6, width 1-7).',
         ),
     );
 
@@ -144,6 +169,84 @@ test('dig forward parses custom height, width, and distance and rejects invalid 
     say(bot, 'dig forward 2 3 5');
     assert.deepEqual(bot.chatMessages, ['I cannot dig while sleeping.']);
     assert.equal(bot.digForward.start.mock.callCount(), 2);
+});
+
+test('dig forward resolves player look direction from yaw', () => {
+    const bot = loadTerrainBot();
+    const player = addPlayer(bot);
+
+    const cases = [
+        [0, 'north'],
+        [Math.PI, 'south'],
+        [-Math.PI / 2, 'east'],
+        [Math.PI / 2, 'west'],
+    ];
+    for (const [yaw, expected] of cases) {
+        player.yaw = yaw;
+        say(bot, 'dig forward');
+        assert.deepEqual(bot.digForward.start.mock.calls.at(-1).arguments, [
+            4,
+            1,
+            null,
+            expected,
+        ]);
+    }
+});
+
+test('dig forward supports explicit directions and aliases without a visible player', () => {
+    const bot = loadTerrainBot();
+
+    say(bot, 'dig forward north', 'Ghost');
+    say(bot, '  DIG   FORWARD   s  ', 'Ghost');
+    say(bot, 'dig forward 2 3 10 E', 'Ghost');
+    say(bot, 'dig forward 5 2 8 west', 'Ghost');
+    say(bot, 'dig forward w', 'Ghost');
+
+    assert.deepEqual(
+        bot.digForward.start.mock.calls.map((c) => c.arguments),
+        [
+            [4, 1, null, 'north'],
+            [4, 1, null, 'south'],
+            [2, 3, 10, 'east'],
+            [5, 2, 8, 'west'],
+            [4, 1, null, 'west'],
+        ],
+    );
+});
+
+test('dig forward refuses invisible sender without explicit direction and invalid directions without stopping active digging', () => {
+    const bot = loadTerrainBot();
+    bot.digForward.active = true;
+
+    say(bot, 'dig forward', 'Ghost');
+    say(bot, 'dig forward 2 3 5', 'Ghost');
+    assert.equal(bot.digForward.start.mock.callCount(), 0);
+    assert.equal(bot.digForward.stop.mock.callCount(), 0);
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot see Ghost right now. Specify a direction: dig forward [<height> <width> <distance>] <north|south|east|west>.',
+        'I cannot see Ghost right now. Specify a direction: dig forward [<height> <width> <distance>] <north|south|east|west>.',
+    ]);
+
+    bot.chatMessages.length = 0;
+    const invalid = [
+        'dig forward up',
+        'dig forward north extra',
+        'dig forward 2 3 5 up',
+        'dig forward 2 3 5 north extra',
+        'dig forward 0 3 5 north',
+    ];
+    for (const cmd of invalid) {
+        say(bot, cmd);
+    }
+    assert.equal(bot.digForward.start.mock.callCount(), 0);
+    assert.equal(bot.digForward.stop.mock.callCount(), 0);
+    assert.ok(
+        bot.chatMessages.every(
+            (m) =>
+                m ===
+                'Usage: dig forward [<height> <width> <distance>] [<north|south|east|west>] (positive integers, height 1-6, width 1-7).',
+        ),
+    );
 });
 
 test('stop dig forward and any other shared command stop digging', () => {
@@ -216,6 +319,7 @@ test('other commands are refused while clearing, except stop clear and help', ()
         'dig forward',
         'dig forward 2 3 5',
         'stop dig forward',
+        'metro 10',
         'clear 0 64 0 1 64 1',
     ];
     for (const command of refused) {
@@ -395,6 +499,7 @@ test('other commands are refused while filling, except stop fill, pos, inventory
         'clear 0 64 0 1 64 1',
         'fill',
         'fill dirt',
+        'metro 10',
     ];
     for (const command of refused) {
         say(bot, command);
@@ -419,6 +524,139 @@ test('other commands are refused while filling, except stop fill, pos, inventory
 
     say(bot, 'stop fill');
     assert.equal(bot.fill.stop.mock.callCount(), 1);
+});
+
+test('metro parses distance with player look direction, explicit directions, and aliases, stops digForward, cancels tasks, and refuses while sleeping', async () => {
+    const bot = loadTerrainBot();
+    const player = addPlayer(bot, 'Steve');
+    player.yaw = Math.PI;
+    bot.digForward.active = true;
+
+    say(bot, '  METRO   25  ');
+    await flush();
+    assert.equal(bot.digForward.stop.mock.callCount(), 1);
+    assert.equal(bot.pathfinder.goals.at(-1).goal, null);
+    assert.deepEqual(bot.metro.start.mock.calls[0].arguments, [25, 'south']);
+
+    say(bot, 'metro 10 n', 'Alex');
+    say(bot, 'metro 12 S', 'Alex');
+    say(bot, '  METRO   8   e  ', 'Alex');
+    say(bot, 'metro 5 west', 'Alex');
+    await flush();
+    assert.deepEqual(
+        bot.metro.start.mock.calls.slice(1).map((c) => c.arguments),
+        [
+            [10, 'north'],
+            [12, 'south'],
+            [8, 'east'],
+            [5, 'west'],
+        ],
+    );
+
+    bot.chatMessages.length = 0;
+    bot.isSleeping = true;
+    bot.digForward.active = true;
+    const stopCallsBefore = bot.digForward.stop.mock.callCount();
+    say(bot, 'metro 10 north');
+    await flush();
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot build a metro while sleeping.',
+    ]);
+    assert.equal(bot.metro.start.mock.callCount(), 5);
+    assert.equal(bot.digForward.stop.mock.callCount(), stopCallsBefore);
+});
+
+test('metro rejects invalid arguments and invisible sender without stopping active digging', async () => {
+    const bot = loadTerrainBot();
+    bot.digForward.active = true;
+
+    const invalid = [
+        'metro',
+        'metro 0',
+        'metro -5',
+        'metro 2.5',
+        'metro abc',
+        'metro 10 up',
+        'metro 10 north extra',
+        'metro 99999999999999999999',
+    ];
+    for (const cmd of invalid) {
+        say(bot, cmd);
+    }
+    await flush();
+
+    assert.equal(bot.metro.start.mock.callCount(), 0);
+    assert.equal(bot.digForward.stop.mock.callCount(), 0);
+    assert.equal(bot.chatMessages.length, invalid.length);
+    assert.ok(
+        bot.chatMessages.every(
+            (m) =>
+                m ===
+                'Usage: metro <distance> [<north|south|east|west>] (positive integer distance).',
+        ),
+    );
+
+    bot.chatMessages.length = 0;
+    say(bot, 'metro 10', 'Ghost');
+    await flush();
+    assert.equal(bot.metro.start.mock.callCount(), 0);
+    assert.equal(bot.digForward.stop.mock.callCount(), 0);
+    assert.deepEqual(bot.chatMessages, [
+        'I cannot see Ghost right now. Specify a direction: metro <distance> <north|south|east|west>.',
+    ]);
+});
+
+test('other commands are refused while building a metro, except stop metro, pos, inventory, and help', () => {
+    const bot = loadTerrainBot();
+    addPlayer(bot);
+    bot.metro.active = true;
+
+    const refused = [
+        'come',
+        'follow',
+        'stop follow',
+        'give',
+        'sleep',
+        'boat',
+        'cart',
+        'portal',
+        'dig forward',
+        'stop dig forward',
+        'pos1',
+        'pos2',
+        'pos clear',
+        'clear',
+        'fill',
+        'metro 10',
+    ];
+    for (const command of refused) {
+        say(bot, command);
+    }
+    say(bot, 'hello');
+
+    assert.equal(bot.chatMessages.length, refused.length);
+    assert.ok(
+        bot.chatMessages.every(
+            (m) => m === 'I am busy building a metro. Use "stop metro" first.',
+        ),
+    );
+
+    bot.chatMessages.length = 0;
+    say(bot, 'pos');
+    assert.equal(bot.fill.showSelection.mock.callCount(), 1);
+
+    say(bot, 'inventory');
+    assert.ok(bot.chatMessages.some((m) => m.includes('empty')));
+
+    say(bot, 'help');
+    assert.ok(
+        bot.chatMessages
+            .join(' ')
+            .includes('metro <distance> [<north|south|east|west>]'),
+    );
+
+    say(bot, 'stop metro');
+    assert.equal(bot.metro.stop.mock.callCount(), 1);
 });
 
 test('give keeps pickaxes, shovels, axes, beds, and food while dropping blocks', async () => {
