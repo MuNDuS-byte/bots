@@ -4,13 +4,34 @@ Includes all [shared commands](../shared/commands.md) (`come`, `follow`, `stop f
 
 During `give`, the bot keeps pickaxes, shovels, axes, beds, and food while dropping other items and blocks.
 
-## dig forward [\<height\> \<width\> \<distance\>]
+## dig forward [\<height\> \<width\> \<distance\>] [\<north|south|east|west\>]
 
-Without arguments, the bot endlessly digs a four-block-high, one-block-wide tunnel straight ahead. When `<height>` (`1–6`), `<width>` (`1–7`), and `<distance>` (`>= 1`) are provided as positive integers, the bot digs a tunnel of that height and width (centered perpendicular to its facing direction) for up to `<distance>` blocks forward and stops once the target distance is reached. Note that `height = 1` requires clear head space above the block for the bot to step forward. In both modes, it stops with a message if there is nothing to break within 10 blocks (or within the remaining distance), if there is water, lava or a hostile mob, or if there is stone ahead and it has no pickaxe.
+Without size arguments, the bot endlessly digs a four-block-high, one-block-wide tunnel straight ahead from its own cell. When `<height>` (`1–6`), `<width>` (`1–7`), and `<distance>` (`>= 1`) are provided as positive integers, the bot digs a tunnel of that height and width (centered perpendicular to its facing direction) for up to `<distance>` blocks forward from its own cell and stops once the target distance is reached. Note that `height = 1` requires clear head space above the block for the bot to step forward.
+
+By default, the tunnel direction follows your look direction (`north`, `south`, `east`, or `west`). You can also specify an explicit direction (`north|south|east|west` or short aliases `n|s|e|w`) after `dig forward` or after `<distance>`. If you are not visible and no explicit direction is supplied, the bot refuses with a usage hint.
+
+In all modes, it stops with a message if there is nothing to break within 10 blocks (or within the remaining distance), if there is water, lava or a hostile mob, or if there is stone ahead and it has no pickaxe.
 
 ## stop dig forward
 
 The bot stops digging. Any other command also stops it.
+
+## metro \<distance\> [\<north|south|east|west\>]
+
+Builds a 3-block-high, 2-block-wide metro tunnel (`lat = 0, 1`, expanding to the right of the facing direction) for `<distance>` blocks forward from the bot's own cell, with a solid 2-block-wide `packed_ice` floor at `y - 1`.
+
+- Direction follows your look direction (`north`, `south`, `east`, or `west`) by default, or an explicit `north|south|east|west` (short aliases `n|s|e|w`). If you are not visible and no direction is specified, the bot refuses with a usage hint.
+- Strictly uses `packed_ice` for the floor and skips floor cells that already contain `packed_ice`.
+- Stops with a message if `packed_ice` runs out before starting the next step.
+- Bridges over caves and voids using `packed_ice`.
+- Re-digs falling blocks (gravel, sand, concrete powder, etc.) that drop into the tunnel.
+- Places torches every 5 blocks when available, preferring the tunnel wall at `y = 1` and falling back to placing on the `packed_ice` floor in open caves; torch placement failures do not stop the metro.
+- Stops for safety on water, lava, waterlogged blocks, hostile mobs, missing required tools, or unbreakable blocks.
+- Refused while sleeping; while active, all other commands (except `help`, `inventory`, `pos`, and `stop metro`) are refused until `stop metro` is used.
+
+## stop metro
+
+Stops active metro building and resets movement and digging.
 
 ## pos1 [under|\<x\> \<y\> \<z\>]
 

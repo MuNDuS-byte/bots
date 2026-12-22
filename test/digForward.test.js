@@ -597,7 +597,117 @@ test('rejects invalid height, width, or distance passed directly to start()', as
         assert.equal(bot.digForward.active, false);
         assert.equal(bot.pathfinder.movements, 'previous movements');
         assert.deepEqual(bot.chatMessages, [
-            'Usage: dig forward [<height> <width> <distance>] (positive integers, height 1-6, width 1-7).',
+            'Usage: dig forward [<height> <width> <distance>] [<north|south|east|west>] (positive integers, height 1-6, width 1-7).',
         ]);
     }
+});
+
+test('digs along explicit cardinal directions overriding bot yaw', async () => {
+    const cases = [
+        ['north', Math.PI, [0, -1], [1, 0]],
+        ['south', 0, [0, 1], [-1, 0]],
+        ['east', Math.PI / 2, [1, 0], [0, 1]],
+        ['west', -Math.PI / 2, [-1, 0], [0, -1]],
+    ];
+
+    for (const [direction, yaw, [fx, fz], [rx, rz]] of cases) {
+        const dirWorld = createWorld();
+        dirWorld.set(vec(fx, 64, fz), 'dirt');
+        dirWorld.set(vec(fx + rx, 64, fz + rz), 'dirt');
+        dirWorld.set(vec(fx - rx, 64, fz - rz), 'dirt');
+        // Opposite direction block must remain untouched.
+        dirWorld.set(vec(-fx, 64, -fz), 'dirt');
+
+        const bot = createBot({ world: dirWorld, yaw });
+        await bot.digForward.start(1, 3, 1, direction);
+
+        assert.equal(dirWorld.blockAt(vec(fx, 64, fz)).name, 'air', direction);
+        assert.equal(
+            dirWorld.blockAt(vec(fx + rx, 64, fz + rz)).name,
+            'air',
+            direction,
+        );
+        assert.equal(
+            dirWorld.blockAt(vec(fx - rx, 64, fz - rz)).name,
+            'air',
+            direction,
+        );
+        assert.equal(
+            dirWorld.blockAt(vec(-fx, 64, -fz)).name,
+            'dirt',
+            direction,
+        );
+        assert.deepEqual(bot.chatMessages, [
+            'Finished digging forward (1 block).',
+        ]);
+    }
+});
+
+test('supports short direction aliases with uppercase and surrounding whitespace', async () => {
+    const cases = [
+        ['  N  ', [0, -1]],
+        [' S ', [0, 1]],
+        ['E', [1, 0]],
+        ['  w', [-1, 0]],
+    ];
+
+    for (const [alias, [fx, fz]] of cases) {
+        const aliasWorld = createWorld();
+        aliasWorld.set(vec(fx, 64, fz), 'dirt');
+        const bot = createBot({ world: aliasWorld, yaw: Math.PI / 2 });
+
+        await bot.digForward.start(1, 1, 1, alias);
+
+        assert.deepEqual(bot.dug, [[fx, 64, fz]], alias);
+        assert.deepEqual(
+            bot.chatMessages,
+            ['Finished digging forward (1 block).'],
+            alias,
+        );
+    }
+});
+
+test('rejects invalid explicit directions passed to start()', async () => {
+    world.set(vec(0, 64, -1), 'dirt');
+    const invalidDirections = [
+        'up',
+        'diagonal',
+        'toString',
+        '__proto__',
+        '',
+        123,
+    ];
+
+    for (const direction of invalidDirections) {
+        const bot = createBot({ world });
+        await bot.digForward.start(2, 1, 1, direction);
+        assert.deepEqual(bot.dug, [], String(direction));
+        assert.equal(bot.digForward.active, false, String(direction));
+        assert.equal(
+            bot.pathfinder.movements,
+            'previous movements',
+            String(direction),
+        );
+        assert.deepEqual(
+            bot.chatMessages,
+            [
+                'Usage: dig forward [<height> <width> <distance>] [<north|south|east|west>] (positive integers, height 1-6, width 1-7).',
+            ],
+            String(direction),
+        );
+    }
+});
+
+test('falls back to bot.entity.yaw when explicit direction is omitted', async () => {
+    // Explicit yaw facing east (-PI/2)
+    world.set(vec(1, 64, 0), 'dirt');
+    const eastBot = createBot({ world, yaw: -Math.PI / 2 });
+    await eastBot.digForward.start(1, 1, 1);
+    assert.deepEqual(eastBot.dug, [[1, 64, 0]]);
+
+    // Undefined yaw defaults to north (0, -1)
+    world.set(vec(0, 64, -1), 'dirt');
+    const undefBot = createBot({ world, yaw: undefined });
+    await undefBot.digForward.start(1, 1, 1);
+    assert.deepEqual(undefBot.dug, [[0, 64, -1]]);
 });

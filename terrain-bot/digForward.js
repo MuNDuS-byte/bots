@@ -2,6 +2,19 @@ const {
     Movements,
     goals: { GoalBlock },
 } = require('mineflayer-pathfinder');
+const {
+    DIRECTION_VECTORS,
+    normalizeDirection,
+    yawToDirection,
+    getRightDirection,
+} = require('./direction');
+const {
+    LIQUID_BLOCKS,
+    hasLiquidAround: hasLiquidAroundPosition,
+    hasHostileAhead: hasHostileAheadOfBot,
+    needsPickaxe: blockNeedsPickaxe,
+    hasPickaxe: botHasPickaxe,
+} = require('./safety');
 
 const DEFAULT_HEIGHT = 4;
 const DEFAULT_WIDTH = 1;
@@ -10,36 +23,14 @@ const MAX_HEIGHT = 6;
 const MIN_WIDTH = 1;
 const MAX_WIDTH = 7;
 const SEARCH_DISTANCE = 10;
-const HOSTILE_DISTANCE = 6;
 const USAGE_MESSAGE =
-    'Usage: dig forward [<height> <width> <distance>] (positive integers, height 1-6, width 1-7).';
-const LIQUIDS = ['water', 'lava', 'bubble_column'];
-const NEIGHBORS = [
-    [0, 0, 0],
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 1, 0],
-    [0, -1, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-];
+    'Usage: dig forward [<height> <width> <distance>] [<north|south|east|west>] (positive integers, height 1-6, width 1-7).';
 
 module.exports = function digForward(bot) {
     let request = 0;
     let previousMovements;
 
     bot.digForward = { active: false, start, stop };
-
-    function getDirection() {
-        const dx = -Math.sin(bot.entity.yaw);
-        const dz = -Math.cos(bot.entity.yaw);
-        if (Math.abs(dx) > Math.abs(dz)) return { x: Math.sign(dx), z: 0 };
-        return { x: 0, z: Math.sign(dz) };
-    }
-
-    function getRightDirection(direction) {
-        return { x: -direction.z || 0, z: direction.x || 0 };
-    }
 
     function getLateralOffsets(width) {
         const offsets = [0];
@@ -76,43 +67,17 @@ module.exports = function digForward(bot) {
             block &&
                 !block.unknown &&
                 block.boundingBox === 'block' &&
-                !LIQUIDS.includes(block.name) &&
+                !LIQUID_BLOCKS.has(block.name) &&
                 block.diggable !== false,
         );
     }
 
-    function isLiquid(block) {
-        if (!block) return false;
-        if (LIQUIDS.includes(block.name)) return true;
-        return block.getProperties?.().waterlogged === true;
-    }
-
     function hasLiquidAround(position) {
-        return NEIGHBORS.some(([x, y, z]) =>
-            isLiquid(bot.blockAt(position.offset(x, y, z))),
-        );
+        return hasLiquidAroundPosition(bot, position);
     }
 
     function hasHostileAhead(direction, width = DEFAULT_WIDTH) {
-        const origin = bot.entity.position;
-        const sideLimit = Math.max(3, Math.ceil(width / 2) + 1);
-        return Object.values(bot.entities).some((entity) => {
-            if (entity === bot.entity) return false;
-            if (entity.type !== 'hostile' && entity.kind !== 'Hostile mobs') {
-                return false;
-            }
-            const dx = entity.position.x - origin.x;
-            const dy = entity.position.y - origin.y;
-            const dz = entity.position.z - origin.z;
-            const forward = dx * direction.x + dz * direction.z;
-            const side = Math.abs(dx * direction.z - dz * direction.x);
-            return (
-                forward >= -1 &&
-                forward <= HOSTILE_DISTANCE &&
-                side <= sideLimit &&
-                Math.abs(dy) <= 3
-            );
-        });
+        return hasHostileAheadOfBot(bot, direction, width);
     }
 
     function bestTool(block) {
@@ -130,16 +95,11 @@ module.exports = function digForward(bot) {
     }
 
     function needsPickaxe(block) {
-        if (block.material?.includes('pickaxe')) return true;
-        return Object.keys(block.harvestTools || {}).some((id) =>
-            bot.registry.items[id]?.name.endsWith('_pickaxe'),
-        );
+        return blockNeedsPickaxe(bot, block);
     }
 
     function hasPickaxe() {
-        return bot.inventory
-            .items()
-            .some((item) => item.name.endsWith('_pickaxe'));
+        return botHasPickaxe(bot);
     }
 
     function fail(message) {
@@ -156,7 +116,17 @@ module.exports = function digForward(bot) {
         height = DEFAULT_HEIGHT,
         width = DEFAULT_WIDTH,
         maxDistance = null,
+        directionName = null,
     ) {
+        let resolvedDirection = null;
+        if (directionName !== null && directionName !== undefined) {
+            resolvedDirection = normalizeDirection(directionName);
+            if (!resolvedDirection) {
+                bot.chat(USAGE_MESSAGE);
+                return;
+            }
+        }
+
         if (
             !Number.isSafeInteger(height) ||
             height < MIN_HEIGHT ||
@@ -187,7 +157,11 @@ module.exports = function digForward(bot) {
             movements.scafoldingBlocks = [];
             bot.pathfinder.setMovements(movements);
 
-            const direction = getDirection();
+            const direction = {
+                ...DIRECTION_VECTORS[
+                    resolvedDirection || yawToDirection(bot.entity.yaw)
+                ],
+            };
             const right = getRightDirection(direction);
             const startOrigin = bot.entity.position.floored();
 
@@ -420,3 +394,6 @@ module.exports.MAX_HEIGHT = MAX_HEIGHT;
 module.exports.MIN_WIDTH = MIN_WIDTH;
 module.exports.MAX_WIDTH = MAX_WIDTH;
 module.exports.USAGE_MESSAGE = USAGE_MESSAGE;
+module.exports.normalizeDirection = normalizeDirection;
+module.exports.yawToDirection = yawToDirection;
+module.exports.DIRECTION_VECTORS = DIRECTION_VECTORS;
