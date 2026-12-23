@@ -7,6 +7,21 @@ const {
     goals: { GoalNear, GoalBlock },
 } = require('mineflayer-pathfinder');
 const Vec3 = require('vec3').Vec3 || require('vec3');
+const {
+    SCAFFOLD_BLOCKS,
+    DIRECTIONS,
+    DIRECTION_ALIASES,
+    TOOL_TIER_RANKS,
+    MAX_CHAT_LINE_LENGTH,
+    writeJsonAtomic,
+    normalizeDirection,
+    yawToDirection,
+    getBlockProperties,
+    isDroppedItemEntity,
+    shouldKeepBuilderItem,
+    getToolTierRank,
+    sendWrappedChat,
+} = require('./builderUtils');
 
 const DEFAULT_STORE_PATH = path.join(__dirname, 'lamps.json');
 
@@ -27,46 +42,6 @@ const MAX_SCAFFOLD_ATTEMPTS = 4;
 const DEFAULT_JUMP_APEX_TIMEOUT_MS = 700;
 const DEFAULT_LANDING_TIMEOUT_MS = 1000;
 const DEFAULT_CENTER_TIMEOUT_MS = 250;
-
-const SCAFFOLD_BLOCKS = [
-    'dirt',
-    'coarse_dirt',
-    'rooted_dirt',
-    'netherrack',
-    'cobbled_deepslate',
-    'cobblestone',
-    'deepslate',
-    'stone',
-    'andesite',
-    'diorite',
-    'granite',
-    'tuff',
-    'sandstone',
-    'oak_planks',
-    'spruce_planks',
-    'birch_planks',
-    'jungle_planks',
-    'acacia_planks',
-    'dark_oak_planks',
-];
-
-const DIRECTIONS = Object.freeze({
-    north: Object.freeze({ name: 'north', dx: 0, dz: -1, yaw: 0 }),
-    south: Object.freeze({ name: 'south', dx: 0, dz: 1, yaw: Math.PI }),
-    east: Object.freeze({ name: 'east', dx: 1, dz: 0, yaw: -Math.PI / 2 }),
-    west: Object.freeze({ name: 'west', dx: -1, dz: 0, yaw: Math.PI / 2 }),
-});
-
-const DIRECTION_ALIASES = Object.freeze({
-    n: 'north',
-    north: 'north',
-    s: 'south',
-    south: 'south',
-    e: 'east',
-    east: 'east',
-    w: 'west',
-    west: 'west',
-});
 
 const AIR_BLOCKS = new Set(['air', 'cave_air', 'void_air']);
 
@@ -124,32 +99,7 @@ const DEFAULT_WAIT_POLL_MS = 750;
 const WAIT_REMINDER_MS = 30_000;
 const ITEM_PICKUP_RADIUS = 12;
 const PLAYER_FOLLOW_MAX_RADIUS = 24;
-const MAX_CHAT_LINE_LENGTH = 180;
 const MAX_PLACE_RETRIES = 2;
-
-const TOOL_TIER_RANKS = {
-    netherite: 6,
-    diamond: 5,
-    golden: 4,
-    iron: 3,
-    stone: 2,
-    wooden: 1,
-};
-
-function normalizeDirection(input) {
-    if (typeof input !== 'string') return null;
-    return DIRECTION_ALIASES[input.trim().toLowerCase()] || null;
-}
-
-function yawToDirection(yaw) {
-    const angle = Number.isFinite(yaw) ? yaw : 0;
-    const fx = -Math.sin(angle);
-    const fz = -Math.cos(angle);
-    if (Math.abs(fx) >= Math.abs(fz)) {
-        return fx > 0 ? 'east' : 'west';
-    }
-    return fz > 0 ? 'south' : 'north';
-}
 
 function isAirBlock(block) {
     if (!block) return true;
@@ -381,34 +331,6 @@ function formatRequiredResources(lampCount) {
         .join(', ');
 }
 
-function sendWrappedChat(bot, prefix, parts, separator = ', ') {
-    let line = prefix;
-    for (const part of parts) {
-        const sep = line === prefix ? (prefix ? ' ' : '') : separator;
-        const addition = `${sep}${part}`;
-        if (line.length + addition.length > MAX_CHAT_LINE_LENGTH && line !== prefix) {
-            bot.chat(line);
-            line = part;
-        } else {
-            line += addition;
-        }
-    }
-    if (line) {
-        bot.chat(line);
-    }
-}
-
-function getBlockProperties(block) {
-    if (!block) return {};
-    if (typeof block.getProperties === 'function') {
-        return block.getProperties() || {};
-    }
-    if (block.properties && typeof block.properties === 'object') {
-        return block.properties;
-    }
-    return {};
-}
-
 function matchesExpectedProperties(block, expectedProps) {
     if (!expectedProps) return true;
     const props = getBlockProperties(block);
@@ -426,22 +348,6 @@ function matchesExpectedProperties(block, expectedProps) {
 function isEntryAlreadyBuilt(block, entry) {
     if (!block || block.name !== entry.itemName) return false;
     return matchesExpectedProperties(block, entry.expectedProps);
-}
-
-function isDroppedItemEntity(entity) {
-    if (!entity || !entity.position) return false;
-    if (entity.name === 'item') return true;
-    if (entity.type === 'object' && entity.displayName === 'Item') return true;
-    if (entity.objectType === 'Item') return true;
-    return false;
-}
-
-function getToolTierRank(itemName) {
-    if (typeof itemName !== 'string') return 0;
-    for (const [tier, rank] of Object.entries(TOOL_TIER_RANKS)) {
-        if (itemName.startsWith(`${tier}_`)) return rank;
-    }
-    return 0;
 }
 
 function pickToolForBlock(bot, blockName) {
@@ -514,15 +420,6 @@ function sanitizeStoredPoints(raw) {
     return valid;
 }
 
-function shouldKeepBuilderItem(item) {
-    if (!item || typeof item.name !== 'string') return false;
-    return (
-        item.name.endsWith('_pickaxe') ||
-        item.name.endsWith('_shovel') ||
-        item.name.endsWith('_axe')
-    );
-}
-
 function createLamppostPlugin(options = {}) {
     const {
         storePath = DEFAULT_STORE_PATH,
@@ -539,7 +436,19 @@ function createLamppostPlugin(options = {}) {
         let active = false;
         let state = 'idle'; // 'idle' | 'waiting' | 'building'
         let buildRequest = 0;
-        let cancelWaitTimer = null;
+        const activeCancelCallbacks = new Set();
+
+        function flushCancelCallbacks() {
+            const cbs = [...activeCancelCallbacks];
+            activeCancelCallbacks.clear();
+            for (const fn of cbs) {
+                try {
+                    fn();
+                } catch {
+                    // Ignore cancel cleanup errors.
+                }
+            }
+        }
 
         function loadPoints() {
             if (!persist) return [];
@@ -556,12 +465,7 @@ function createLamppostPlugin(options = {}) {
         function savePoints() {
             if (!persist) return;
             try {
-                fs.mkdirSync(path.dirname(storePath), { recursive: true });
-                fs.writeFileSync(
-                    storePath,
-                    `${JSON.stringify(points, null, 2)}\n`,
-                    'utf8',
-                );
+                writeJsonAtomic(storePath, points);
             } catch (error) {
                 console.error('Could not save lamps queue:', error);
             }
@@ -581,12 +485,10 @@ function createLamppostPlugin(options = {}) {
                 }
                 const finish = () => {
                     clearTimeout(timer);
-                    if (cancelWaitTimer === finish) {
-                        cancelWaitTimer = null;
-                    }
+                    activeCancelCallbacks.delete(finish);
                     resolve();
                 };
-                cancelWaitTimer = finish;
+                activeCancelCallbacks.add(finish);
                 const timer = setTimeout(finish, ms);
                 if (typeof timer.unref === 'function') timer.unref();
             });
@@ -620,9 +522,7 @@ function createLamppostPlugin(options = {}) {
                     if (typeof bot.removeListener === 'function') {
                         bot.removeListener('physicsTick', check);
                     }
-                    if (cancelWaitTimer === onCancel) {
-                        cancelWaitTimer = null;
-                    }
+                    activeCancelCallbacks.delete(onCancel);
                     resolve(matched);
                 };
                 const onCancel = () => finish(false);
@@ -636,7 +536,7 @@ function createLamppostPlugin(options = {}) {
                     }
                 };
 
-                cancelWaitTimer = onCancel;
+                activeCancelCallbacks.add(onCancel);
                 if (typeof bot.on === 'function') {
                     bot.on('physicsTick', check);
                 }
@@ -1444,10 +1344,7 @@ function createLamppostPlugin(options = {}) {
             buildRequest++;
             active = false;
             state = 'idle';
-            if (cancelWaitTimer) {
-                cancelWaitTimer();
-                cancelWaitTimer = null;
-            }
+            flushCancelCallbacks();
             safeReleaseControls();
             if (typeof bot.pathfinder?.setGoal === 'function') {
                 bot.pathfinder.setGoal(null);
@@ -1461,18 +1358,22 @@ function createLamppostPlugin(options = {}) {
             }
         }
 
-        async function startBuild(requester) {
+        function canStartBuild() {
             if (points.length === 0) {
-                bot.chat(
-                    'No lamp points queued. Use "lamp add" first.',
-                );
-                return;
+                bot.chat('No lamp points queued. Use "lamp add" first.');
+                return false;
             }
-
             if (active) {
                 bot.chat(
                     'I am already working on lamps. Use "stop lamp" first.',
                 );
+                return false;
+            }
+            return true;
+        }
+
+        async function startBuild(requester) {
+            if (!canStartBuild()) {
                 return;
             }
 
@@ -1575,6 +1476,7 @@ function createLamppostPlugin(options = {}) {
             undoPoint,
             removePoint,
             clearPoints,
+            canStartBuild,
             startBuild,
             stop,
         };

@@ -180,6 +180,19 @@ const CARDINAL_DIRECTIONS = [
     [0, -1],
 ];
 
+function parseOwnerSet(rawOwners) {
+    const set = new Set();
+    if (!rawOwners) return set;
+    const list = Array.isArray(rawOwners)
+        ? rawOwners
+        : String(rawOwners).split(',');
+    for (const entry of list) {
+        const name = String(entry || '').trim().toLowerCase();
+        if (name) set.add(name);
+    }
+    return set;
+}
+
 function createBaseBot(connection, options = {}) {
     const {
         plugins = [],
@@ -188,7 +201,9 @@ function createBaseBot(connection, options = {}) {
         onCommand = null,
         keepItem = () => false,
         allowDropFood = () => false,
+        owners = process.env.BOT_OWNERS,
     } = options;
+    const allowedOwners = parseOwnerSet(owners);
 
     const fullConnection = { ...DEFAULT_CONNECTION, ...connection };
     const bot = mineflayer.createBot(fullConnection);
@@ -911,6 +926,12 @@ function createBaseBot(connection, options = {}) {
 
     bot.on('chat', (username, message) => {
         if (username === bot.username) return;
+        if (
+            allowedOwners.size > 0 &&
+            !allowedOwners.has(String(username || '').trim().toLowerCase())
+        ) {
+            return;
+        }
 
         const normalized = message.trim().toLowerCase().replace(/\s+/g, ' ');
         const botPrefix = `${String(bot.username || '').toLowerCase()} `;

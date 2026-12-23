@@ -384,6 +384,22 @@ test('parseBlockStateString and mapBlockToItem handle special wall/double blocks
         itemName: 'spruce_slab',
         itemCount: 2,
     });
+    assert.deepEqual(mapBlockToItem('snow', { layers: '3' }), {
+        itemName: 'snow',
+        itemCount: 3,
+    });
+    assert.deepEqual(mapBlockToItem('white_candle', { candles: '4' }), {
+        itemName: 'white_candle',
+        itemCount: 4,
+    });
+    assert.deepEqual(mapBlockToItem('sea_pickle', { pickles: '2' }), {
+        itemName: 'sea_pickle',
+        itemCount: 2,
+    });
+    assert.deepEqual(mapBlockToItem('turtle_egg', { eggs: '3' }), {
+        itemName: 'turtle_egg',
+        itemCount: 3,
+    });
 });
 
 test('validates URLs against SSRF/http/non-schematic paths and guards local path traversal', async () => {
@@ -453,7 +469,153 @@ test('validates URLs against SSRF/http/non-schematic paths and guards local path
             fakeFetch,
         );
         assert.equal(downloaded.name, 'Tower');
+        assert.equal(downloaded.savedFilename, 'Tower.nbt');
         assert.equal(fs.existsSync(path.join(tmpDir, 'Tower.nbt')), true);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('hardens schematic downloads against hex/int SSRF, DNS rebinding, unsafe redirects, and quota exhaustion', async () => {
+    // Hex-mapped IPv6, integer IPv4, benchmark subnet, and embedded credentials
+    assert.equal(
+        validateSchematicUrl('https://[::ffff:7f00:1]/house.nbt').ok,
+        false,
+    );
+    assert.equal(
+        validateSchematicUrl('https://2130706433/house.nbt').ok,
+        false,
+    );
+    assert.equal(
+        validateSchematicUrl('https://198.18.0.10/house.nbt').ok,
+        false,
+    );
+    assert.equal(
+        validateSchematicUrl('https://user:secret@example.com/house.nbt').ok,
+        false,
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'schem-ssrf-'));
+    try {
+        const sampleBuf = makeStructureNbtBuffer(
+            [1, 1, 1],
+            [{ Name: 'minecraft:stone' }],
+            [{ pos: [0, 0, 0], state: 0 }],
+        );
+
+        // 1) DNS rebinding: public hostname resolving to private/loopback IP must be blocked before fetch!
+        let fetchCalledOnRebind = false;
+        await assert.rejects(
+            () =>
+                downloadSchematic(
+                    'https://rebind.example.com/builds/Evil.nbt',
+                    tmpDir,
+                    async () => {
+                        fetchCalledOnRebind = true;
+                        throw new Error('Should not be reached');
+                    },
+                    {
+                        lookupImpl: async () => [
+                            { address: '127.0.0.1', family: 4 },
+                        ],
+                    },
+                ),
+            /local or private network/,
+        );
+        assert.equal(fetchCalledOnRebind, false);
+
+        // 2) Redirect to private IP or HTTP must be blocked
+        await assert.rejects(
+            () =>
+                downloadSchematic(
+                    'https://example.com/builds/Start.nbt',
+                    tmpDir,
+                    async () => ({
+                        ok: false,
+                        status: 302,
+                        headers: {
+                            get: (h) =>
+                                h.toLowerCase() === 'location'
+                                    ? 'https://10.0.0.8/secret.nbt'
+                                    : null,
+                        },
+                    }),
+                    {
+                        lookupImpl: async () => [
+                            { address: '93.184.216.34', family: 4 },
+                        ],
+                    },
+                ),
+            /Unsafe redirect blocked/,
+        );
+
+        // 3) Safe HTTPS redirect to public CDN host succeeds
+        let hopCount = 0;
+        const redirected = await downloadSchematic(
+            'https://example.com/builds/Redirected.nbt',
+            tmpDir,
+            async () => {
+                hopCount++;
+                if (hopCount === 1) {
+                    return {
+                        ok: false,
+                        status: 302,
+                        headers: {
+                            get: (h) =>
+                                h.toLowerCase() === 'location'
+                                    ? 'https://cdn.example.com/files/RedirectedFinal.nbt'
+                                    : null,
+                        },
+                    };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => String(sampleBuf.length) },
+                    arrayBuffer: async () => sampleBuf,
+                };
+            },
+            {
+                lookupImpl: async () => [
+                    { address: '93.184.216.34', family: 4 },
+                ],
+            },
+        );
+        assert.equal(hopCount, 2);
+        assert.equal(redirected.savedFilename, 'Redirected.nbt');
+
+        // 4) Folder quota enforcement (maxFiles & maxTotalBytes)
+        await assert.rejects(
+            () =>
+                downloadSchematic(
+                    'https://example.com/builds/TooMany.nbt',
+                    tmpDir,
+                    async () => ({
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => String(sampleBuf.length) },
+                        arrayBuffer: async () => sampleBuf,
+                    }),
+                    { maxFiles: 1 },
+                ),
+            /quota exceeded/,
+        );
+
+        await assert.rejects(
+            () =>
+                downloadSchematic(
+                    'https://example.com/builds/TooBigDir.nbt',
+                    tmpDir,
+                    async () => ({
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => String(sampleBuf.length) },
+                        arrayBuffer: async () => sampleBuf,
+                    }),
+                    { maxFiles: 50, maxTotalBytes: 10 },
+                ),
+            /size quota exceeded/,
+        );
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
