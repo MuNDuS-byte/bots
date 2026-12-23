@@ -54,6 +54,8 @@ Its language, runtime, architecture, and exact purpose are defined by the reposi
 
 ## Commit and PR Rules
 
+- Keep `main` as the single long-lived branch containing all up-to-date bots.
+- For each new feature or bugfix, create a short-lived task branch from `main` (e.g., `feat/<name>` or `fix/<name>`), open a pull request, merge into `main`, and delete the temporary branch after merging.
 - Do not create commits unless explicitly requested.
 - Keep pull requests limited to the requested work.
 - Never include secrets or unnecessary generated artifacts.

@@ -1,6 +1,8 @@
 'use strict';
 
+const dns = require('node:dns');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const nbt = require('prismarine-nbt');
 
@@ -8,6 +10,9 @@ const DEFAULT_SCHEMATICS_DIR = path.join(__dirname, 'schematics');
 const SUPPORTED_EXTENSIONS = ['.litematic', '.schem', '.nbt'];
 const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const DOWNLOAD_TIMEOUT_MS = 15_000;
+const MAX_REDIRECTS = 3;
+const DEFAULT_MAX_SCHEMATIC_FILES = 100;
+const DEFAULT_MAX_SCHEMATICS_DIR_BYTES = 100 * 1024 * 1024; // 100 MB
 
 const SKIP_BLOCKS = new Set([
     'air',
@@ -152,8 +157,27 @@ function mapBlockToItem(name, props = {}) {
         }
     }
 
-    const itemCount =
-        name.endsWith('_slab') && props.type === 'double' ? 2 : 1;
+    let itemCount = 1;
+    if (name.endsWith('_slab') && props.type === 'double') {
+        itemCount = 2;
+    } else if (name === 'snow' && /^\d+$/.test(String(props.layers || ''))) {
+        itemCount = Math.min(8, Math.max(1, Number(props.layers)));
+    } else if (
+        (name === 'candle' || name.endsWith('_candle')) &&
+        /^\d+$/.test(String(props.candles || ''))
+    ) {
+        itemCount = Math.min(4, Math.max(1, Number(props.candles)));
+    } else if (
+        name === 'sea_pickle' &&
+        /^\d+$/.test(String(props.pickles || ''))
+    ) {
+        itemCount = Math.min(4, Math.max(1, Number(props.pickles)));
+    } else if (
+        name === 'turtle_egg' &&
+        /^\d+$/.test(String(props.eggs || ''))
+    ) {
+        itemCount = Math.min(4, Math.max(1, Number(props.eggs)));
+    }
 
     return { itemName, itemCount };
 }
@@ -555,10 +579,25 @@ function rotateSchematic(schematic, directionOrSteps = 'north') {
     };
 }
 
+function isPrivateIpv4Octets(a, b) {
+    return (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 198 && (b === 18 || b === 19)) ||
+        a >= 224
+    );
+}
+
 function isPrivateOrLocalHostname(hostname) {
     const host = String(hostname || '')
         .toLowerCase()
-        .replace(/^\[|\]$/g, '');
+        .replace(/^\[|\]$/g, '')
+        .replace(/\.$/, '');
     if (
         !host ||
         host === 'localhost' ||
@@ -569,42 +608,58 @@ function isPrivateOrLocalHostname(hostname) {
         return true;
     }
 
-    // IPv6 private/loopback/link-local
+    // IPv6 private/loopback/link-local/IPv4-mapped
     if (host.includes(':')) {
         if (
             host === '::1' ||
             host === '::' ||
             host.startsWith('fc') ||
             host.startsWith('fd') ||
-            host.startsWith('fe80') ||
-            host.startsWith('::ffff:')
+            host.startsWith('fe8') ||
+            host.startsWith('fe9') ||
+            host.startsWith('fea') ||
+            host.startsWith('feb') ||
+            host.startsWith('ff')
         ) {
+            return true;
+        }
+        if (host.startsWith('::ffff:')) {
+            const tail = host.slice('::ffff:'.length);
+            const dotted = tail.match(
+                /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
+            );
+            if (dotted) {
+                return isPrivateIpv4Octets(
+                    Number(dotted[1]),
+                    Number(dotted[2]),
+                );
+            }
+            const hexPair = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+            if (hexPair) {
+                const hi = parseInt(hexPair[1], 16);
+                return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff);
+            }
             return true;
         }
     }
 
-    // IPv4 private/loopback/link-local/unspecified
+    // IPv4 private/loopback/link-local/unspecified/multicast
     const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (ipv4) {
-        const a = Number(ipv4[1]);
-        const b = Number(ipv4[2]);
-        if (
-            a === 0 ||
-            a === 10 ||
-            a === 127 ||
-            (a === 169 && b === 254) ||
-            (a === 172 && b >= 16 && b <= 31) ||
-            (a === 192 && b === 168) ||
-            (a === 100 && b >= 64 && b <= 127)
-        ) {
-            return true;
-        }
+        const octets = ipv4.slice(1, 5).map(Number);
+        if (octets.some((o) => o > 255)) return true;
+        return isPrivateIpv4Octets(octets[0], octets[1]);
+    }
+
+    // Pure numeric / hex integer IPv4 representations (e.g. 2130706433 or 0x7f000001)
+    if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) {
+        return true;
     }
 
     return false;
 }
 
-function validateSchematicUrl(rawUrl) {
+function validateSchematicUrl(rawUrl, { requireExtension = true } = {}) {
     let parsed;
     try {
         parsed = new URL(String(rawUrl || '').trim());
@@ -619,6 +674,13 @@ function validateSchematicUrl(rawUrl) {
         };
     }
 
+    if (parsed.username || parsed.password) {
+        return {
+            ok: false,
+            error: 'Credentials in schematic URLs are not allowed.',
+        };
+    }
+
     if (isPrivateOrLocalHostname(parsed.hostname)) {
         return {
             ok: false,
@@ -627,14 +689,87 @@ function validateSchematicUrl(rawUrl) {
     }
 
     const ext = path.extname(parsed.pathname).toLowerCase();
-    if (!SUPPORTED_EXTENSIONS.includes(ext)) {
+    if (requireExtension && !SUPPORTED_EXTENSIONS.includes(ext)) {
         return {
             ok: false,
             error: `URL must point directly to a ${SUPPORTED_EXTENSIONS.join(', ')} file.`,
         };
     }
 
-    return { ok: true, url: parsed, ext };
+    return {
+        ok: true,
+        url: parsed,
+        ext: SUPPORTED_EXTENSIONS.includes(ext) ? ext : '',
+    };
+}
+
+async function assertPublicResolvedHost(hostname, lookupImpl) {
+    const cleanHost = String(hostname || '').replace(/^\[|\]$/g, '');
+    if (isPrivateOrLocalHostname(cleanHost)) {
+        throw new Error('Local or private network URLs are not allowed.');
+    }
+    if (net.isIP(cleanHost) !== 0 || typeof lookupImpl !== 'function') {
+        return;
+    }
+
+    let records;
+    try {
+        records = await lookupImpl(cleanHost, { all: true, verbatim: true });
+    } catch (error) {
+        throw new Error(`Could not resolve host "${cleanHost}": ${error.message}`);
+    }
+    const list = Array.isArray(records) ? records : records ? [records] : [];
+    if (list.length === 0) {
+        throw new Error(`Could not resolve host "${cleanHost}".`);
+    }
+    for (const rec of list) {
+        const addr = typeof rec === 'string' ? rec : rec?.address;
+        if (!addr || isPrivateOrLocalHostname(addr)) {
+            throw new Error(
+                'URL resolved to a local or private network address.',
+            );
+        }
+    }
+}
+
+function enforceSchematicsQuota(
+    schematicsDir,
+    targetPath,
+    incomingBytes,
+    maxFiles = DEFAULT_MAX_SCHEMATIC_FILES,
+    maxTotalBytes = DEFAULT_MAX_SCHEMATICS_DIR_BYTES,
+) {
+    if (!fs.existsSync(schematicsDir)) return;
+    const entries = fs.readdirSync(schematicsDir);
+    let fileCount = 0;
+    let totalBytes = 0;
+    const resolvedTarget = path.resolve(targetPath);
+
+    for (const entry of entries) {
+        if (entry === '.gitkeep') continue;
+        const full = path.resolve(schematicsDir, entry);
+        let stat;
+        try {
+            stat = fs.statSync(full);
+        } catch {
+            continue;
+        }
+        if (!stat.isFile()) continue;
+        if (full === resolvedTarget) continue; // Overwriting existing file replaces its bytes
+        fileCount++;
+        totalBytes += stat.size;
+    }
+
+    if (fileCount + 1 > maxFiles) {
+        throw new Error(
+            `Schematics folder quota exceeded (max ${maxFiles} files). Remove old files first.`,
+        );
+    }
+    if (totalBytes + incomingBytes > maxTotalBytes) {
+        throw new Error(
+            `Schematics folder size quota exceeded (max ${Math.floor(maxTotalBytes / (1024 * 1024))} MB).`,
+        );
+    }
 }
 
 function sanitizeFilename(rawName, ext) {
@@ -696,34 +831,94 @@ async function downloadSchematic(
     rawUrl,
     schematicsDir = DEFAULT_SCHEMATICS_DIR,
     fetchImpl = globalThis.fetch,
+    options = {},
 ) {
-    const check = validateSchematicUrl(rawUrl);
-    if (!check.ok) {
-        throw new Error(check.error);
+    const initialCheck = validateSchematicUrl(rawUrl, {
+        requireExtension: true,
+    });
+    if (!initialCheck.ok) {
+        throw new Error(initialCheck.error);
     }
     if (typeof fetchImpl !== 'function') {
         throw new Error('HTTP download is not available in this runtime.');
     }
 
+    const {
+        lookupImpl = fetchImpl === globalThis.fetch
+            ? dns.promises.lookup
+            : null,
+        maxFiles = DEFAULT_MAX_SCHEMATIC_FILES,
+        maxTotalBytes = DEFAULT_MAX_SCHEMATICS_DIR_BYTES,
+    } = options;
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
     if (typeof timer.unref === 'function') timer.unref();
 
+    let currentUrl = initialCheck.url;
+    let effectiveExt = initialCheck.ext;
     let response;
     try {
-        response = await fetchImpl(check.url.href, {
-            signal: controller.signal,
-            redirect: 'follow',
-        });
+        for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            await assertPublicResolvedHost(currentUrl.hostname, lookupImpl);
+            response = await fetchImpl(currentUrl.href, {
+                signal: controller.signal,
+                redirect: 'manual',
+            });
+
+            if (
+                response &&
+                response.status >= 300 &&
+                response.status < 400
+            ) {
+                if (hop >= MAX_REDIRECTS) {
+                    throw new Error(
+                        `Too many redirects (max ${MAX_REDIRECTS}).`,
+                    );
+                }
+                const location = response.headers?.get?.('location');
+                if (!location) {
+                    throw new Error(
+                        `Redirect HTTP ${response.status} missing Location header.`,
+                    );
+                }
+                let resolvedNext;
+                try {
+                    resolvedNext = new URL(location, currentUrl.href).href;
+                } catch {
+                    throw new Error('Invalid redirect URL.');
+                }
+                const hopCheck = validateSchematicUrl(resolvedNext, {
+                    requireExtension: false,
+                });
+                if (!hopCheck.ok) {
+                    throw new Error(`Unsafe redirect blocked: ${hopCheck.error}`);
+                }
+                currentUrl = hopCheck.url;
+                if (hopCheck.ext) effectiveExt = hopCheck.ext;
+                continue;
+            }
+            break;
+        }
     } catch (error) {
+        if (
+            error.message.startsWith('Unsafe redirect blocked:') ||
+            error.message.startsWith('Too many redirects') ||
+            error.message.includes('local or private network') ||
+            error.message.startsWith('Could not resolve host')
+        ) {
+            throw error;
+        }
         throw new Error(`Could not download schematic: ${error.message}`);
     } finally {
         clearTimeout(timer);
     }
 
-    if (!response.ok) {
+    if (!response || !response.ok) {
+        const status = response?.status ?? 'unknown';
+        const statusText = response?.statusText || '';
         throw new Error(
-            `Download failed with HTTP ${response.status} ${response.statusText || ''}`.trim(),
+            `Download failed with HTTP ${status} ${statusText}`.trim(),
         );
     }
 
@@ -739,17 +934,25 @@ async function downloadSchematic(
     }
 
     const filename = sanitizeFilename(
-        decodeURIComponent(path.basename(check.url.pathname)),
-        check.ext,
+        decodeURIComponent(path.basename(initialCheck.url.pathname)),
+        effectiveExt,
     );
-    const stem = path.basename(filename, check.ext);
-    const schematic = await parseSchematicBuffer(buffer, stem, check.ext);
+    const stem = path.basename(filename, effectiveExt);
+    const schematic = await parseSchematicBuffer(buffer, stem, effectiveExt);
 
     fs.mkdirSync(schematicsDir, { recursive: true });
     const targetPath = path.resolve(schematicsDir, filename);
     const rootResolved = path.resolve(schematicsDir);
     if (targetPath.startsWith(`${rootResolved}${path.sep}`)) {
+        enforceSchematicsQuota(
+            rootResolved,
+            targetPath,
+            buffer.length,
+            maxFiles,
+            maxTotalBytes,
+        );
         fs.writeFileSync(targetPath, buffer);
+        schematic.savedFilename = filename;
     }
 
     return schematic;
@@ -760,6 +963,9 @@ async function loadSchematicReference(
     {
         schematicsDir = DEFAULT_SCHEMATICS_DIR,
         fetchImpl = globalThis.fetch,
+        lookupImpl,
+        maxFiles,
+        maxTotalBytes,
     } = {},
 ) {
     const trimmed = String(ref || '').trim();
@@ -768,7 +974,11 @@ async function loadSchematicReference(
     }
 
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
-        return downloadSchematic(trimmed, schematicsDir, fetchImpl);
+        return downloadSchematic(trimmed, schematicsDir, fetchImpl, {
+            lookupImpl,
+            maxFiles,
+            maxTotalBytes,
+        });
     }
 
     const localPath = resolveLocalSchematicPath(trimmed, schematicsDir);

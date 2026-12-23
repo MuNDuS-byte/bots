@@ -21,7 +21,11 @@ const BUILD_BUSY_MESSAGE =
     'I am busy building a schematic. Use "stop build" first.';
 const BUILD_USAGE =
     'Usage: build <name|url> [<x> <y> <z> [north|south|east|west]]';
+const BUILD_PREVIEW_USAGE =
+    'Usage: build preview <name|url> [<x> <y> <z> [north|south|east|west]]';
 const BUILD_INFO_USAGE = 'Usage: build info <name|url>';
+const BUILD_CHEST_USAGE =
+    'Usage: build chest add [<x> <y> <z>] | build chest list | build chest clear';
 
 function isLampAddCommand(command) {
     return command === 'lamp add' || command.startsWith('lamp add ');
@@ -35,6 +39,14 @@ function isBuildInfoCommand(command) {
     return command === 'build info' || command.startsWith('build info ');
 }
 
+function isBuildPreviewCommand(command) {
+    return command === 'build preview' || command.startsWith('build preview ');
+}
+
+function isBuildChestCommand(command) {
+    return command === 'build chest' || command.startsWith('build chest ');
+}
+
 function isBuildStartCommand(command) {
     if (command === 'build') return true;
     if (!command.startsWith('build ')) return false;
@@ -43,6 +55,10 @@ function isBuildStartCommand(command) {
         command === 'build status' ||
         command === 'build resume' ||
         command === 'build cancel' ||
+        command === 'build confirm' ||
+        command === 'build recheck' ||
+        isBuildPreviewCommand(command) ||
+        isBuildChestCommand(command) ||
         isBuildInfoCommand(command)
     ) {
         return false;
@@ -116,6 +132,54 @@ function parseBuildInfoArgs(rawTokens) {
     return { ok: true, ref: rawTokens[2] };
 }
 
+function parseBuildPreviewArgs(rawTokens) {
+    if (
+        rawTokens.length < 3 ||
+        rawTokens[0].toLowerCase() !== 'build' ||
+        rawTokens[1].toLowerCase() !== 'preview' ||
+        !rawTokens[2]
+    ) {
+        return { ok: false };
+    }
+    return parseBuildStartArgs(['build', ...rawTokens.slice(2)]);
+}
+
+function parseBuildChestArgs(command) {
+    if (command === 'build chest add') {
+        return { ok: true, action: 'add', fromPlayer: true };
+    }
+    if (command === 'build chest list') {
+        return { ok: true, action: 'list' };
+    }
+    if (command === 'build chest clear') {
+        return { ok: true, action: 'clear' };
+    }
+    const parts = command.split(' ');
+    if (
+        parts.length === 6 &&
+        parts[0] === 'build' &&
+        parts[1] === 'chest' &&
+        parts[2] === 'add'
+    ) {
+        const coords = [];
+        for (const token of parts.slice(3, 6)) {
+            if (!/^-?\d+$/.test(token)) return { ok: false };
+            const n = Number(token);
+            if (!Number.isSafeInteger(n)) return { ok: false };
+            coords.push(n || 0);
+        }
+        return {
+            ok: true,
+            action: 'add',
+            fromPlayer: false,
+            x: coords[0],
+            y: coords[1],
+            z: coords[2],
+        };
+    }
+    return { ok: false };
+}
+
 function parseBuildStartArgs(rawTokens) {
     if (rawTokens.length < 2 || rawTokens[0].toLowerCase() !== 'build') {
         return { ok: false };
@@ -172,7 +236,13 @@ createBaseBot(connection, {
         'stop lamp',
         'build list',
         'build info <name|url>',
+        'build preview <name|url> [<x> <y> <z> [dir]]',
         'build <name|url> [<x> <y> <z> [dir]]',
+        'build confirm',
+        'build recheck',
+        'build chest add [<x> <y> <z>]',
+        'build chest list',
+        'build chest clear',
         'build resume',
         'build cancel',
         'build status',
@@ -194,7 +264,11 @@ createBaseBot(connection, {
             command === 'build status' ||
             command === 'build resume' ||
             command === 'build cancel' ||
+            command === 'build confirm' ||
+            command === 'build recheck' ||
             command === 'stop build' ||
+            isBuildPreviewCommand(command) ||
+            isBuildChestCommand(command) ||
             isBuildInfoCommand(command) ||
             isBuildStartCommand(command)
         );
@@ -225,6 +299,11 @@ createBaseBot(connection, {
             return true;
         }
 
+        if (command === 'build chest list') {
+            bot.schematicBuilder.listBuildChests();
+            return true;
+        }
+
         if (isBuildInfoCommand(command)) {
             const rawTokens = extractRawTokens(
                 rawMessage,
@@ -242,8 +321,32 @@ createBaseBot(connection, {
             return true;
         }
 
+        if (isBuildPreviewCommand(command)) {
+            const rawTokens = extractRawTokens(
+                rawMessage,
+                command,
+                bot.username,
+            );
+            const parsed = parseBuildPreviewArgs(rawTokens);
+            if (!parsed.ok) {
+                bot.chat(BUILD_PREVIEW_USAGE);
+                return true;
+            }
+            void bot.schematicBuilder
+                .preview(username, parsed.ref, parsed.coords, parsed.direction)
+                .catch((error) => {
+                    console.error('Schematic preview error:', error);
+                });
+            return true;
+        }
+
         if (bot.lamppost?.active) {
             bot.chat(LAMP_BUSY_MESSAGE);
+            return true;
+        }
+
+        if (command === 'build recheck') {
+            bot.schematicBuilder.recheckChests();
             return true;
         }
 
@@ -252,9 +355,40 @@ createBaseBot(connection, {
             return true;
         }
 
+        if (command === 'build confirm') {
+            if (bot.isSleeping) {
+                bot.chat('I cannot build schematics while sleeping.');
+                return true;
+            }
+            if (
+                typeof bot.schematicBuilder.hasPendingConfirm === 'function' &&
+                !bot.schematicBuilder.hasPendingConfirm()
+            ) {
+                void bot.schematicBuilder
+                    .confirmPendingBuild(username)
+                    .catch((error) => {
+                        console.error('Schematic confirm error:', error);
+                    });
+                return true;
+            }
+            shared.cancelTasks();
+            void bot.schematicBuilder
+                .confirmPendingBuild(username)
+                .catch((error) => {
+                    console.error('Schematic confirm error:', error);
+                });
+            return true;
+        }
+
         if (command === 'build resume') {
             if (bot.isSleeping) {
                 bot.chat('I cannot build schematics while sleeping.');
+                return true;
+            }
+            if (
+                typeof bot.schematicBuilder.canResume === 'function' &&
+                !bot.schematicBuilder.canResume()
+            ) {
                 return true;
             }
             shared.cancelTasks();
@@ -266,6 +400,28 @@ createBaseBot(connection, {
 
         if (command === 'build cancel') {
             bot.schematicBuilder.cancelSaved();
+            return true;
+        }
+
+        if (isBuildChestCommand(command)) {
+            const parsed = parseBuildChestArgs(command);
+            if (!parsed.ok) {
+                bot.chat(BUILD_CHEST_USAGE);
+                return true;
+            }
+            if (parsed.action === 'add') {
+                if (parsed.fromPlayer) {
+                    bot.schematicBuilder.addBuildChestFromPlayer(username);
+                } else {
+                    bot.schematicBuilder.addBuildChest(
+                        parsed.x,
+                        parsed.y,
+                        parsed.z,
+                    );
+                }
+            } else if (parsed.action === 'clear') {
+                bot.schematicBuilder.clearBuildChests();
+            }
             return true;
         }
 
@@ -283,6 +439,18 @@ createBaseBot(connection, {
             const parsed = parseBuildStartArgs(rawTokens);
             if (!parsed.ok) {
                 bot.chat(BUILD_USAGE);
+                return true;
+            }
+
+            if (
+                typeof bot.schematicBuilder.canStartBuild === 'function' &&
+                !bot.schematicBuilder.canStartBuild(
+                    username,
+                    parsed.ref,
+                    parsed.coords,
+                    parsed.direction,
+                )
+            ) {
                 return true;
             }
 
@@ -337,6 +505,12 @@ createBaseBot(connection, {
         if (command === 'lamp build') {
             if (bot.isSleeping) {
                 bot.chat('I cannot build lamps while sleeping.');
+                return true;
+            }
+            if (
+                typeof bot.lamppost.canStartBuild === 'function' &&
+                !bot.lamppost.canStartBuild()
+            ) {
                 return true;
             }
 
